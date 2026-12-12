@@ -4,12 +4,18 @@ Pequeno servidor gratuito (Cloudflare Workers) que o gamedex usa para falar com 
 a Steam não aceita chamadas direto do navegador, e a **sua chave da Steam não pode ficar no site** (o repositório é público).
 A chave e o seu SteamID ficam guardados só no Cloudflare, como *secrets*.
 
-O Worker responde a duas rotas, e só para o seu site (e para o `localhost`, para testes):
+O Worker responde às rotas abaixo, e só para o seu site (e para o `localhost`, para testes):
 
 | Rota | Para que serve |
 |---|---|
 | `GET /steam/owned` | lista os jogos da sua conta Steam (nome, tempo jogado, último jogo, capa) |
-| `GET /steam/search?term=nome` | acha a capa de qualquer jogo pelo nome |
+| `GET /steam/details?appid=N&lang=pt\|en` | gêneros, desenvolvedora e ano na loja da Steam |
+| `GET /steam/achievements?appid=N` | conquistas feitas/total da sua conta Steam |
+| `GET /steam/search?term=nome` | acha a capa de qualquer jogo pelo nome na Steam |
+| `GET /sgdb/search?term=nome` | acha capas extras no SteamGridDB |
+| `POST /epic/auth`, `/epic/owned`, `/epic/catalog` | autentica OAuth e lista seus jogos da Epic Games (PC + Android Mobile) |
+| `POST /gog/auth`, `/gog/owned` | autentica OAuth e lista seus jogos da GOG |
+| `POST /amazon/auth`, `/amazon/owned` | autentica LWA e lista seus jogos da Amazon Games / Prime Gaming |
 
 ## Jeito mais fácil: botão "Deploy to Cloudflare" (sem terminal)
 

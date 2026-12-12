@@ -241,6 +241,9 @@ select.input { width: auto; min-width: 160px; }
 .stat__n { font-family: var(--font-display); font-weight: 700; font-size: 28px; letter-spacing: 0.06em; line-height: 1; }
 .errlist { display: grid; gap: var(--sp-1); max-height: 280px; overflow: auto; }
 .errlist li { padding: var(--sp-4) var(--sp-6); background-color: var(--bg-secondary); border-left: 2px solid var(--border); }
+.takeout-list { display: grid; gap: var(--sp-2); max-height: 360px; overflow: auto; padding-right: var(--sp-2); }
+.sync-grid { display: grid; gap: var(--sp-5); }
+.sync-card { display: grid; gap: var(--sp-4); padding: var(--sp-6) var(--sp-7); background-color: var(--surface-2); border: 1px solid var(--border); }
 .bar { height: 2px; background: var(--border); }
 .bar span { display: block; height: 100%; background: var(--accent); transition: width var(--dur) var(--ease); }
 .choice { display: flex; gap: var(--sp-6); align-items: flex-start; min-height: 44px; padding: var(--sp-6) var(--sp-7); background-color: var(--surface); border: 1px solid var(--border); cursor: pointer; }

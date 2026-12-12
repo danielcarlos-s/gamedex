@@ -255,3 +255,145 @@ test('worker: /steam/search tenta de novo com iniciais maiúsculas quando a Stea
   });
   assert.equal(calls.length, 2);
 });
+
+const postReq = (path, body, origin = OK) => /** @type {any} */ ({
+  method: 'POST',
+  url: W + path,
+  headers: { get: (/** @type {string} */ name) => (name.toLowerCase() === 'origin' ? origin : name.toLowerCase() === 'content-type' ? 'application/json' : null) },
+  json: async () => body,
+});
+
+test('worker: /gog/auth e /gog/owned trocam código da URL, paginam biblioteca e rotacionam refresh_token', async () => {
+  await withFetch((u) => {
+    if (u.includes('auth.gog.com/token') && u.includes('grant_type=authorization_code')) {
+      return u.includes('code=GOGCODE123') ? jsonRes({ refresh_token: 'GOG_RT_1', user_id: '42' }) : jsonRes({ error: 'invalid_grant' }, 400);
+    }
+    if (u.includes('auth.gog.com/token') && u.includes('grant_type=refresh_token')) {
+      return u.includes('refresh_token=GOG_RT_1') ? jsonRes({ access_token: 'GOG_AT', refresh_token: 'GOG_RT_2' }) : jsonRes({}, 401);
+    }
+    if (u.includes('getFilteredProducts') && u.includes('page=1')) {
+      return jsonRes({ totalPages: 2, products: [{ id: 100, title: 'The Witcher 3', category: 'RPG' }, { id: 999, title: 'Filme', isMovie: true }] });
+    }
+    if (u.includes('getFilteredProducts') && u.includes('page=2')) {
+      return jsonRes({ totalPages: 2, products: [{ id: 200, title: 'Cyberpunk 2077', category: 'Action' }] });
+    }
+    return jsonRes({}, 404);
+  }, async () => {
+    const authRes = await handle(postReq('/gog/auth', { code: 'https://embed.gog.com/on_login_success?origin=client&code=GOGCODE123' }), env);
+    assert.equal(authRes.status, 200);
+    assert.equal(authRes.headers.get('Cache-Control'), 'no-store');
+    assert.deepEqual(await authRes.json(), { refreshToken: 'GOG_RT_1', userId: '42' });
+
+    assert.equal((await handle(postReq('/gog/auth', { code: 'https://embed.gog.com/on_login_success?code=BADCODE1' }), env)).status, 401);
+
+    const ownedRes = await handle(postReq('/gog/owned', { refreshToken: 'GOG_RT_1' }), env);
+    assert.equal(ownedRes.status, 200);
+    const b = await ownedRes.json();
+    assert.equal(b.count, 2);
+    assert.equal(b.refreshToken, 'GOG_RT_2');
+    assert.deepEqual(b.games, [
+      { id: '100', title: 'The Witcher 3', genres: ['RPG'] },
+      { id: '200', title: 'Cyberpunk 2077', genres: ['Action'] },
+    ]);
+
+    const exp = await handle(postReq('/gog/owned', { refreshToken: 'EXPIRED_TOKEN' }), env);
+    assert.equal(exp.status, 401);
+    assert.deepEqual(await exp.json(), { error: 'auth_expired' });
+  });
+});
+
+test('worker: /epic/auth e /epic/owned detectam jogos de PC e Android (Epic Mobile) e filtram DLC/Unreal', async () => {
+  const CODE = 'abcdef0123456789abcdef0123456789';
+  await withFetch((u) => {
+    if (u.includes('/account/api/oauth/token')) {
+      return jsonRes({ access_token: 'EPIC_AT', refresh_token: 'EPIC_RT_NEW', displayName: 'Daniel' });
+    }
+    if (u.includes('/assets/Windows')) {
+      return jsonRes([
+        { namespace: 'ns_both', catalogItemId: 'cid_both', appName: 'BloonsTD6' },
+        { namespace: 'ns_pc', catalogItemId: 'cid_pc', appName: 'AlanWake2' },
+        { namespace: 'ue', catalogItemId: 'cid_ue', appName: 'UE_Asset' },
+      ]);
+    }
+    if (u.includes('/assets/Android')) {
+      return jsonRes([
+        { namespace: 'ns_both', catalogItemId: 'cid_both', appName: 'BloonsTD6' },
+        { namespace: 'ns_mob', catalogItemId: 'cid_mob', appName: 'KOTOR_Android' },
+      ]);
+    }
+    if (u.includes('/library/api/public/items')) {
+      return jsonRes({
+        records: [
+          {
+            namespace: 'ns_both', catalogItemId: 'cid_both', appName: 'BloonsTD6',
+            metadata: { title: 'Bloons TD 6', developer: 'Ninja Kiwi', effectiveDate: '2022-07-01T00:00:00Z', keyImages: [{ type: 'DieselGameBoxTall', url: 'https://cdn.epic.test/btd6.jpg' }] },
+          },
+          { namespace: 'ns_pc', catalogItemId: 'cid_pc', appName: 'AlanWake2' },
+          { namespace: 'ns_dlc', catalogItemId: 'cid_dlc', appName: 'AW2_DLC', metadata: { title: 'AW2 Expansion', mainGameItem: { id: 'cid_pc' } } },
+        ],
+        responseMetadata: {},
+      });
+    }
+    if (u.includes('/catalog/api/shared/namespace/ns_pc/bulk/items')) {
+      return jsonRes({ cid_pc: { id: 'cid_pc', title: 'Alan Wake 2', developer: 'Remedy', releaseInfo: [{ releaseDate: '2023-10-27', platform: ['Windows'] }] } });
+    }
+    if (u.includes('/catalog/api/shared/namespace/ns_mob/bulk/items')) {
+      return jsonRes({ cid_mob: { id: 'cid_mob', title: 'STAR WARS: KOTOR', developer: 'Aspyr', releaseInfo: [{ platform: ['Android'] }] } });
+    }
+    return jsonRes({}, 404);
+  }, async () => {
+    const auth = await handle(postReq('/epic/auth', { code: `{"redirectUrl":"https://epic","authorizationCode":"${CODE}"}` }), env);
+    assert.equal(auth.status, 200);
+    assert.deepEqual(await auth.json(), { refreshToken: 'EPIC_RT_NEW', displayName: 'Daniel' });
+
+    const owned = await handle(postReq('/epic/owned', { refreshToken: 'EPIC_RT_OLD' }), env);
+    assert.equal(owned.status, 200);
+    const b = await owned.json();
+    assert.equal(b.refreshToken, 'EPIC_RT_NEW');
+    const byId = Object.fromEntries(b.games.map((/** @type {any} */ g) => [g.id, g]));
+    assert.equal(b.count, 3, 'DLC e Unreal Engine filtrados');
+    assert.deepEqual(byId.BloonsTD6.platforms, ['android', 'pc']);
+    assert.equal(byId.BloonsTD6.coverUrl, 'https://cdn.epic.test/btd6.jpg');
+    assert.deepEqual(byId.AlanWake2.platforms, ['pc']);
+    assert.equal(byId.AlanWake2.year, 2023);
+    assert.deepEqual(byId.KOTOR_Android.platforms, ['android']);
+  });
+});
+
+test('worker: /amazon/auth e /amazon/owned registram LWA e paginam GetEntitlements', async () => {
+  const SERIAL = '0123456789ABCDEF0123456789ABCDEF';
+  const CID = '3031323334353637383941424344454630313233343536373839414243444546234132554d56484f58375550345637';
+  const VERIFIER = 'a'.repeat(43);
+  let entCalls = 0;
+  await withFetch((u) => {
+    if (u.includes('/auth/register')) {
+      return jsonRes({ response: { success: { tokens: { bearer: { refresh_token: 'Atnr|AMZ_RT_123' } }, extensions: { device_info: { device_serial_number: SERIAL } } } } });
+    }
+    if (u.includes('/auth/token')) {
+      return jsonRes({ access_token: 'Atna|AMZ_AT_123', expires_in: 3600 });
+    }
+    if (u.includes('/api/distribution/entitlements')) {
+      entCalls++;
+      return entCalls === 1
+        ? jsonRes({ nextToken: 'P2', entitlements: [{ product: { id: 'amzn-1', title: 'Control', productDetail: { details: { developer: 'Remedy', releaseDate: '2019-08-27', genres: ['Action'] } } } }] })
+        : jsonRes({ entitlements: [{ product: { id: 'amzn-2', title: 'Celeste', productDetail: { details: { developer: 'Maddy Makes Games', releaseDate: '2018-01-25' } } } }, { product: { id: 'amzn-1', title: 'Control' } }] });
+    }
+    return jsonRes({}, 404);
+  }, async () => {
+    const auth = await handle(postReq('/amazon/auth', {
+      code: 'https://www.amazon.com/?openid.assoc_handle=amzn_sonic_games_launcher&openid.oa2.authorization_code=AN_AMZ_CODE_999',
+      clientId: CID,
+      codeVerifier: VERIFIER,
+      serial: SERIAL,
+    }), env);
+    assert.equal(auth.status, 200);
+    assert.deepEqual(await auth.json(), { refreshToken: 'Atnr|AMZ_RT_123', serial: SERIAL });
+
+    const owned = await handle(postReq('/amazon/owned', { refreshToken: 'Atnr|AMZ_RT_123', serial: SERIAL }), env);
+    assert.equal(owned.status, 200);
+    const b = await owned.json();
+    assert.equal(b.count, 2, 'deduplicado entre páginas');
+    assert.deepEqual(b.games[0], { id: 'amzn-1', title: 'Control', developer: 'Remedy', year: 2019, genres: ['Action'] });
+    assert.equal(b.games[1].year, 2018);
+  });
+});

@@ -477,3 +477,94 @@ test('covers: searchCoverMore não repete o que já foi mostrado e mantém DLC n
     assert.equal(new Set(urls).size, urls.length);
   });
 });
+
+test('stores-sync: Epic separa PC e Epic Mobile (mesmo jogo nas duas vira 1 card com 2 selos no planMerge) e pagina pendingCatalog', async () => {
+  const { fetchEpicOwned, createAmazonLoginSession } = await import('../../js/importers/stores-sync.js');
+  const pkce = await createAmazonLoginSession();
+  assert.ok(pkce.url.includes('openid.oa2.code_challenge=') && pkce.clientId.length > 40 && pkce.codeVerifier.length >= 40 && pkce.serial.length === 32);
+
+  const MOB = 'c-epicmob1';
+  await withFetch((u) => {
+    if (u.endsWith('/epic/owned')) {
+      return jsonRes({
+        count: 2, fetchedAt: '2026-12-11T00:00:00Z', refreshToken: 'RT2',
+        games: [
+          { id: 'btd6', title: 'Bloons TD 6', platforms: ['android', 'pc'], developer: 'Ninja Kiwi', year: 2018 },
+          { id: 'kotor', title: 'STAR WARS: KOTOR', platforms: ['android'], year: 2003 },
+        ],
+        pendingCatalog: [{ namespace: 'ns3', items: [{ catalogItemId: 'c3', appName: 'hades', platforms: ['pc'] }] }],
+        catalogToken: 'CAT_TOK',
+      });
+    }
+    if (u.endsWith('/epic/catalog')) {
+      return jsonRes({ games: [{ id: 'hades', title: 'Hades', platforms: ['pc'], year: 2020 }] });
+    }
+    return jsonRes({}, 404);
+  }, async () => {
+    const res = await fetchEpicOwned('https://w.test', 'RT1', { ensureMobileStore: () => MOB });
+    assert.equal(res.refreshToken, 'RT2');
+    assert.equal(res.pcCount, 2);
+    assert.equal(res.mobileCount, 2);
+    assert.equal(res.games.length, 4, 'Bloons TD 6 gera 1 posse epic + 1 posse Epic Mobile');
+
+    const plan = planMerge([], res.games);
+    assert.equal(plan.toCreate.length, 3, 'Bloons TD 6 mesclado em um único card');
+    const btd = plan.toCreate.find((g) => g.title === 'Bloons TD 6');
+    assert.deepEqual(btd?.ownerships.map((o) => o.store), ['epic', MOB]);
+  });
+});
+
+test('android: Google Takeout (Purchase History e Library) filtra microtransações/livros e pré-desmarca apps utilitários', async () => {
+  const { isGoogleTakeout, extractTakeoutCandidates, takeoutToIncoming, isSyncJson, parseSyncJson } = await import('../../js/importers/android.js');
+  const purchaseJson = [
+    { purchaseHistory: { doc: { documentType: 'Android Apps', title: 'Stardew Valley' }, invoicePrice: 'R$ 24,99', purchaseTime: '2024-01-10T10:00:00Z' } },
+    { purchaseHistory: { doc: { documentType: 'In App Item', title: '500 Gems (Clash)' }, invoicePrice: 'R$ 4,99', purchaseTime: '2024-01-11T10:00:00Z' } },
+    { purchaseHistory: { doc: { documentType: 'Subscription', title: 'Google One' }, invoicePrice: 'R$ 6,99', purchaseTime: '2024-01-12T10:00:00Z' } },
+    { purchaseHistory: { doc: { documentType: 'Android Apps', title: 'WhatsApp Messenger' }, invoicePrice: 'R$ 0,00', purchaseTime: '2024-01-13T10:00:00Z' } },
+  ];
+  assert.equal(isGoogleTakeout(purchaseJson), true);
+  const parsed = extractTakeoutCandidates(purchaseJson);
+  assert.equal(parsed.kind, 'purchase');
+  assert.deepEqual(parsed.items.map((i) => [i.title, i.preselected]), [
+    ['Stardew Valley', true],
+    ['WhatsApp Messenger', false],
+  ]);
+
+  const incoming = takeoutToIncoming(['Stardew Valley'], 'c-gplay123');
+  assert.equal(incoming.length, 1);
+  assert.equal(incoming[0].store, 'c-gplay123');
+
+  const syncPayload = {
+    gamedexSync: 1,
+    games: [
+      { title: 'Dead Cells', store: 'Google Play', storeGameId: 'com.playdigious.deadcells.mobile' },
+      { title: 'Super Meat Boy Forever', store: 'Epic Mobile', storeGameId: 'com.thunderful.smbf' },
+      { title: 'Battlefield 1', store: 'EA app', storeGameId: 'Origin.OFR.50.0001' },
+    ],
+  };
+  assert.equal(isSyncJson(syncPayload), true);
+  /** @type {Record<string, string>} */
+  const created = {};
+  const syncRows = await parseSyncJson(syncPayload, {
+    ensureCustomStore: (name) => {
+      const id = name === 'Google Play' ? 'c-gplay123' : 'c-epicmob1';
+      created[name] = id;
+      return id;
+    },
+  });
+  assert.deepEqual(syncRows.map((r) => [r.title, r.store]), [
+    ['Dead Cells', 'c-gplay123'],
+    ['Super Meat Boy Forever', 'c-epicmob1'],
+    ['Battlefield 1', 'ea'],
+  ]);
+});
+
+test('i18n: dicionários PT e EN têm exatamente as mesmas chaves', async () => {
+  const [{ pt }, { en }] = await Promise.all([import('../../js/i18n/pt.js'), import('../../js/i18n/en.js')]);
+  const ptKeys = Object.keys(pt).sort();
+  const enKeys = Object.keys(en).sort();
+  const missingInEn = ptKeys.filter((k) => !(k in en));
+  const missingInPt = enKeys.filter((k) => !(k in pt));
+  assert.deepEqual(missingInEn, [], 'faltando em en.js: ' + missingInEn.join(', '));
+  assert.deepEqual(missingInPt, [], 'faltando em pt.js: ' + missingInPt.join(', '));
+});

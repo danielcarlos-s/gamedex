@@ -3,31 +3,42 @@ import { icon } from '../icons.js';
 import { db } from '../data-source.js';
 import { planMerge, applyMerge } from '../data/model.js';
 import { fetchOwned, parseSteamCache } from '../importers/steam.js';
+import { fetchGogOwned, fetchEpicOwned, fetchAmazonOwned, fetchLocalSync } from '../importers/stores-sync.js';
+import { isGoogleTakeout, extractTakeoutCandidates, takeoutToIncoming, isSyncJson, parseSyncJson } from '../importers/android.js';
 import { parseCsv, templateCsv } from '../importers/csv.js';
 import { queueCovers, searchCoverMore } from '../importers/covers.js';
 import { queueDetails, gamesToComplete } from '../importers/details.js';
 import { preloadCovers, queueSaveCovers, clearSavedCovers, pendingCovers } from '../data/cover-cache.js';
 import { WORKER_URL } from '../config.js';
 import { esc, storeLabel, storeChip, bindCoverFallback } from './grid.js';
-import { allStoreIds, customStoreFromText } from '../data/stores.js';
+import { allStoreIds, customStoreFromText, ensureStore } from '../data/stores.js';
 import { handoff } from './backup-flow.js';
 
 const MAX_ERRORS_SHOWN = 100;
+const SYNC_META_KEYS = { steam: 'lastSteamSync', epic: 'lastEpicSync', gog: 'lastGogSync', amazon: 'lastAmazonSync' };
 
 /**
- * Tela #/import. Fluxo: escolher fonte → preview do planMerge (nada grava) → confirmar → (opcional) buscar capas.
+ * Tela #/import. Fluxo: escolher fonte (nuvem, local/ADB, Google Takeout, CSV/JSON) → preview do planMerge → confirmar → capas/dados.
  * @param {HTMLElement} root
  * @param {URLSearchParams} [query] `csv=1` leva direto ao envio de arquivo; `store=<id>` pré-seleciona a loja
  * @returns {() => void} limpeza
  */
 export function mountImport(root, query) {
-  let phase = 'idle'; // idle | working | preview | applying | done
+  let phase = 'idle'; // idle | working | takeout | preview | applying | done
   let error = null;
-  let pending = null; // { plan, parseErrors, source, steam }
+  let pending = null; // { plan, parseErrors, source, syncedStores, byStore }
+  let takeout = null; // { items, selected: Set<number>, filter: string }
+  let pasteOpen = false;
+  let pasteDraft = '';
   let doneInfo = null;
-  let steamReady = false; // Worker + SteamID + chave preenchidos
-  let lastSync = null;
-  let defaultStore = allStoreIds().includes(query?.get('store')) ? query.get('store') : ''; // loja usada nas linhas do CSV sem loja (ou em todas, se o CSV não tiver a coluna)
+  let cloud = {
+    url: '',
+    steam: { ready: false, last: null },
+    epic: { ready: false, last: null },
+    gog: { ready: false, last: null },
+    amazon: { ready: false, last: null },
+  };
+  let defaultStore = allStoreIds().includes(query?.get('store')) ? query.get('store') : '';
   let covers = { missing: 0, running: false, done: 0, total: 0, result: null, error: null, choice: null, review: null };
   let abort = null;
   let info = { missing: 0, running: false, done: 0, total: 0, result: null, error: null };
@@ -35,7 +46,7 @@ export function mountImport(root, query) {
   let cc = { withCover: 0, saved: 0, running: false, done: 0, total: 0, result: null, error: null };
   let abortCc = null;
   let disposed = false;
-  bindCoverFallback(root); // opção de capa sem imagem some da lista de escolha
+  bindCoverFallback(root);
 
   const stat = (key, n) => `<div class="stat"><span class="stat__n">${esc(formatNumber(n))}</span><span class="t-label">${esc(t('import.stat.' + key))}</span></div>`;
 
@@ -52,24 +63,63 @@ export function mountImport(root, query) {
     } catch { return null; }
   }
 
+  async function refreshCloudState() {
+    const [url, creds, epicAuth, gogAuth, amazonAuth, lsSteam, lsEpic, lsGog, lsAmz] = await Promise.all([
+      workerUrl(), steamCreds(),
+      db.getMeta('epicAuth'), db.getMeta('gogAuth'), db.getMeta('amazonAuth'),
+      db.getMeta('lastSteamSync'), db.getMeta('lastEpicSync'), db.getMeta('lastGogSync'), db.getMeta('lastAmazonSync'),
+    ]);
+    cloud = {
+      url: url || '',
+      steam: { ready: !!(url && creds), last: lsSteam || null },
+      epic: { ready: !!(url && epicAuth?.refreshToken), last: lsEpic || null },
+      gog: { ready: !!(url && gogAuth?.refreshToken), last: lsGog || null },
+      amazon: { ready: !!(url && amazonAuth?.refreshToken && amazonAuth?.serial), last: lsAmz || null },
+    };
+  }
+
   // ---------- views ----------
+  function storeRowHtml(key, chipId, customTitle) {
+    const st = cloud[key];
+    const lastText = st.last
+      ? t('import.steam.last', { date: formatDate(st.last, { dateStyle: 'medium', timeStyle: 'short' }) })
+      : t('import.steam.never');
+    return `<div class="sync-card">
+      <div class="row">
+        ${storeChip(chipId)}
+        ${customTitle ? `<span class="t-data">${esc(customTitle)}</span>` : ''}
+        <span class="t-hint">${esc(lastText)}</span>
+      </div>
+      <div class="row">
+        ${st.ready
+          ? `<button type="button" class="btn cut-a-8 is-chamfered" data-act="sync-one" data-store="${key}">${esc(t('import.stores.sync'))}</button>`
+          : `<a class="btn btn--ghost cut-a-8 is-chamfered" href="#/settings">${esc(t('import.stores.connect'))}</a>`}
+      </div>
+    </div>`;
+  }
+
   function idleHtml() {
+    const readyList = ['steam', 'epic', 'gog', 'amazon'].filter((k) => cloud[k].ready);
     return `
-      <section class="panel stack">
-        <h2 class="t-section">${esc(t('import.steam.title'))}</h2>
-        <p class="t-body measure">${esc(t('import.steam.text'))}</p>
-        <p class="t-body">${lastSync ? esc(t('import.steam.last', { date: formatDate(lastSync, { dateStyle: 'medium', timeStyle: 'short' }) })) : esc(t('import.steam.never'))}</p>
-        <p class="t-data">${steamReady ? icon('check') : ''} ${esc(t(steamReady ? 'connect.status.ok' : 'connect.status.pending.short'))}</p>
-        <div class="row">${steamReady
-          ? `<button type="button" class="btn btn--primary cut-a-8 is-chamfered" data-act="steam">${esc(t('import.steam.button'))}</button>`
-          : `<a class="btn btn--primary cut-a-8 is-chamfered" href="#/settings">${esc(t('import.open.settings'))}</a>`}</div>
+      <section class="panel panel--live stack">
+        <h2 class="t-section">${esc(t('import.stores.title'))}</h2>
+        <p class="t-body measure">${esc(t('import.stores.text'))}</p>
+        ${readyList.length > 1 ? `<div class="row">
+          <button type="button" class="btn btn--primary cut-a-8 is-chamfered" data-act="sync-all">${esc(t('import.stores.all', { n: readyList.length }))}</button>
+        </div>` : ''}
+        <div class="sync-grid">
+          ${storeRowHtml('steam', 'steam', '')}
+          ${storeRowHtml('epic', 'epic', t('import.stores.epic.label'))}
+          ${storeRowHtml('gog', 'gog', '')}
+          ${storeRowHtml('amazon', 'amazon', '')}
+        </div>
       </section>
       ${coversHtml()}
       ${detailsHtml()}
       ${savedCoversHtml()}
       <section class="panel stack">
-        <h2 class="t-section">${esc(t('import.file.title'))}</h2>
-        <p class="t-body measure">${esc(t('import.file.text'))}</p>
+        <h2 class="t-section">${esc(t('import.local.title'))}</h2>
+        <p class="t-body measure">${esc(t('import.local.text'))}</p>
         <div class="field"><label class="field__label" for="imp-store">${esc(t('import.store.label'))}</label>
           <select id="imp-store" class="input cut-a-6 is-chamfered">
             <option value="">${esc(t('import.store.none'))}</option>
@@ -78,8 +128,20 @@ export function mountImport(root, query) {
           <p class="t-hint measure">${esc(t('import.store.hint'))}</p></div>
         <div class="row">
           <input id="imp-file" class="visually-hidden" type="file" accept=".csv,.json,text/csv,application/json">
-          <label for="imp-file" class="btn cut-a-8 is-chamfered" data-role="file-label" tabindex="0" role="button">${icon('upload')}<span>${esc(t('import.file.button'))}</span></label>
+          <label for="imp-file" class="btn btn--primary cut-a-8 is-chamfered" data-role="file-label" tabindex="0" role="button">${icon('upload')}<span>${esc(t('import.file.button'))}</span></label>
+          <button type="button" class="btn cut-a-8 is-chamfered" data-act="local-sync">${esc(t('import.local.btn'))}</button>
+          <button type="button" class="btn cut-a-8 is-chamfered" data-act="paste-toggle" aria-expanded="${pasteOpen}">${esc(t('import.paste.btn'))}</button>
         </div>
+        ${pasteOpen ? `<div class="stack">
+          <div class="field">
+            <label class="field__label" for="imp-paste">${esc(t('import.paste.label'))}</label>
+            <textarea id="imp-paste" class="input input--area cut-a-6 is-chamfered" rows="5">${esc(pasteDraft)}</textarea>
+          </div>
+          <div class="row">
+            <button type="button" class="btn btn--primary cut-a-8 is-chamfered" data-act="paste-run">${esc(t('import.paste.run'))}</button>
+          </div>
+        </div>` : ''}
+        <p class="t-hint measure">${esc(t('import.local.hint'))}</p>
       </section>
       <section class="panel stack">
         <h2 class="t-section">${esc(t('import.template.title'))}</h2>
@@ -89,6 +151,52 @@ export function mountImport(root, query) {
           <button type="button" class="btn cut-a-8 is-chamfered" data-act="template" data-lang="en">${esc(t('import.template.en'))}</button>
         </div>
       </section>`;
+  }
+
+  function takeoutVisibleIndices() {
+    if (!takeout) return [];
+    const q = takeout.filter.trim().toLowerCase();
+    const out = [];
+    takeout.items.forEach((it, idx) => {
+      if (!q || it.title.toLowerCase().includes(q)) out.push(idx);
+    });
+    return out;
+  }
+
+  function takeoutHtml() {
+    const tk = takeout;
+    const visible = takeoutVisibleIndices();
+    const nSel = tk.selected.size;
+    return `<section class="panel panel--live stack">
+      <h2 class="t-section">${esc(t('import.takeout.title'))}</h2>
+      <p class="t-body measure">${esc(t('import.takeout.text', { selected: formatNumber(nSel), total: formatNumber(tk.items.length) }))}</p>
+      <div class="field">
+        <label class="field__label" for="tk-search">${esc(t('import.takeout.search'))}</label>
+        <input id="tk-search" class="input cut-a-6 is-chamfered" type="search" autocomplete="off" value="${esc(tk.filter)}">
+      </div>
+      <div class="row">
+        <button type="button" class="btn cut-a-8 is-chamfered" data-act="tk-all">${esc(t('import.takeout.all'))}</button>
+        <button type="button" class="btn cut-a-8 is-chamfered" data-act="tk-none">${esc(t('import.takeout.none'))}</button>
+      </div>
+      <div class="takeout-list" data-role="tk-list">
+        ${visible.map((idx) => {
+          const it = tk.items[idx];
+          const meta = [it.price, it.date ? formatDate(it.date, { dateStyle: 'medium' }) : null].filter(Boolean).join(' · ');
+          return `<label class="choice">
+            <input type="checkbox" data-tk-idx="${idx}" ${tk.selected.has(idx) ? 'checked' : ''}>
+            <span>
+              <span class="choice__title">${esc(it.title)}</span>
+              ${meta ? `<span class="t-hint">${esc(meta)}</span>` : ''}
+            </span>
+          </label>`;
+        }).join('')}
+      </div>
+      ${error ? `<p class="field__error" role="alert">${icon('alert')} ${esc(t('err.' + error))}</p>` : ''}
+      <div class="row">
+        <button type="button" class="btn btn--primary cut-a-8 is-chamfered" data-act="tk-confirm">${esc(t('import.takeout.continue', { n: formatNumber(nSel) }))}</button>
+        <button type="button" class="btn btn--ghost cut-a-8 is-chamfered" data-act="cancel">${esc(t('common.cancel'))}</button>
+      </div>
+    </section>`;
   }
 
   function previewHtml() {
@@ -233,70 +341,188 @@ export function mountImport(root, query) {
   function render(focusSel) {
     const head = `<div class="view-head"><h1 class="t-heading" tabindex="-1">${esc(t('import.title'))}</h1></div><hr class="divider">`;
     let body;
-    if (phase === 'working' || phase === 'applying' && !pending) body = `<div class="state panel panel--live" role="status"><div class="loader"></div><span class="t-label">${esc(t('state.loading'))}</span></div>`;
+    if (phase === 'working' || (phase === 'applying' && !pending)) body = `<div class="state panel panel--live" role="status"><div class="loader"></div><span class="t-label">${esc(t('state.loading'))}</span></div>`;
+    else if (phase === 'takeout') body = takeoutHtml();
     else if (phase === 'preview' || phase === 'applying') body = previewHtml();
     else if (phase === 'done') body = doneHtml();
-    else body = (error ? `<div class="panel state--error stack" role="alert"><span class="row">${icon('alert')}<strong>${esc(t('state.error.title'))}</strong></span><p class="t-body">${esc(t('err.' + error))}</p>${(error === 'misconfigured' || error === 'steam_no_credentials' || error === 'worker_not_configured') ? `<a class="btn cut-a-8 is-chamfered" href="#/settings">${esc(t('import.open.settings'))}</a>` : ''}</div>` : '') + idleHtml();
+    else {
+      const needsSettings = error === 'misconfigured' || error === 'steam_no_credentials' || error === 'worker_not_configured' || error === 'auth_expired';
+      body = (error ? `<div class="panel state--error stack" role="alert"><span class="row">${icon('alert')}<strong>${esc(t('state.error.title'))}</strong></span><p class="t-body">${esc(t('err.' + error))}</p>${needsSettings ? `<a class="btn cut-a-8 is-chamfered" href="#/settings">${esc(t('import.stores.connect'))}</a>` : ''}</div>` : '') + idleHtml();
+    }
     root.innerHTML = `${head}<div class="stack">${body}</div>`;
     if (focusSel) root.querySelector(focusSel)?.focus();
   }
 
-  function reset() { phase = 'idle'; error = null; pending = null; render(); }
+  function reset() { phase = 'idle'; error = null; pending = null; takeout = null; render(); }
 
   // ---------- fluxo ----------
-  async function buildPreview(incoming, parseErrors, source, steam = false) {
+  async function buildPreview(incoming, parseErrors, source, syncedStores = []) {
     const existing = await db.getAllGames();
-    /** @type {Map<string, number>} linhas válidas por loja (o preview mostra de onde vem cada uma) */
+    /** @type {Map<string, number>} linhas válidas por loja */
     const byStore = new Map();
     for (const r of incoming) byStore.set(r.store, (byStore.get(r.store) || 0) + 1);
-    pending = { plan: planMerge(existing, incoming, { source }), parseErrors, source, steam, byStore };
+    pending = { plan: planMerge(existing, incoming, { source }), parseErrors, source, syncedStores, byStore };
     phase = 'preview';
   }
 
-  async function syncSteam() {
+  async function fetchOneCloudStore(key, url) {
+    if (key === 'steam') {
+      const creds = await steamCreds();
+      try { return await fetchOwned(url, creds); }
+      catch (e) { throw !creds && e?.code === 'misconfigured' ? { code: 'steam_no_credentials' } : e; }
+    }
+    if (key === 'epic') {
+      const auth = await db.getMeta('epicAuth');
+      if (!auth?.refreshToken) throw { code: 'auth_expired' };
+      const res = await fetchEpicOwned(url, auth.refreshToken, {
+        ensureMobileStore: () => ensureStore('Epic Mobile', 280),
+      });
+      if (res.refreshToken && res.refreshToken !== auth.refreshToken) {
+        await db.setMeta('epicAuth', { ...auth, refreshToken: res.refreshToken });
+      }
+      return res.games;
+    }
+    if (key === 'gog') {
+      const auth = await db.getMeta('gogAuth');
+      if (!auth?.refreshToken) throw { code: 'auth_expired' };
+      const res = await fetchGogOwned(url, auth.refreshToken);
+      if (res.refreshToken && res.refreshToken !== auth.refreshToken) {
+        await db.setMeta('gogAuth', { ...auth, refreshToken: res.refreshToken });
+      }
+      return res.games;
+    }
+    if (key === 'amazon') {
+      const auth = await db.getMeta('amazonAuth');
+      if (!auth?.refreshToken || !auth?.serial) throw { code: 'auth_expired' };
+      const res = await fetchAmazonOwned(url, auth);
+      return res.games;
+    }
+    return [];
+  }
+
+  async function syncStores(keys) {
     error = null; phase = 'working'; render();
     try {
       const url = await workerUrl();
       if (!url) throw { code: 'worker_not_configured' };
-      const creds = await steamCreds();
-      let incoming;
-      try { incoming = await fetchOwned(url, creds); }
-      catch (e) { throw !creds && e?.code === 'misconfigured' ? { code: 'steam_no_credentials' } : e; }
-      await buildPreview(incoming, [], 'api', true);
+      /** @type {any[]} */ const combined = [];
+      for (const k of keys) {
+        const rows = await fetchOneCloudStore(k, url);
+        combined.push(...rows);
+      }
+      await buildPreview(combined, [], 'api', keys);
     } catch (e) { phase = 'idle'; error = e?.code || 'network'; }
     if (!disposed) render(error ? null : '[data-act="confirm"]');
   }
 
-  async function onFile(file) {
+  async function syncLocalBridge() {
     error = null; phase = 'working'; render();
     try {
-      const text = (await file.text()).replace(/^﻿/, '');
-      const head = text.trimStart()[0];
-      if (head === '{' || head === '[') {
-        let json;
-        try { json = JSON.parse(text); } catch { throw { code: 'backup_invalid' }; }
-        if (json?.app === 'gamedex') { handoff.file = file; location.hash = '#/backup'; return; }
-        if (json?.steam_cache) { await buildPreview(parseSteamCache(json), [], 'backup'); }
-        else throw { code: 'backup_invalid' };
-      } else {
-        const { rows, errors } = parseCsv(text, { defaultStore: defaultStore || undefined, resolveStore: customStoreFromText });
-        if (!rows.length && errors.length) throw { code: errors[0].code };
-        await buildPreview(rows, errors, 'csv');
+      const data = await fetchLocalSync();
+      const rows = await parseSyncJson(data, {
+        defaultStore: defaultStore || undefined,
+        resolveStore: customStoreFromText,
+        ensureCustomStore: ensureStore,
+      });
+      await buildPreview(rows, [], 'api');
+    } catch (e) { phase = 'idle'; error = e?.code || 'local_sync_offline'; }
+    if (!disposed) render(error ? null : '[data-act="confirm"]');
+  }
+
+  async function parseTextInput(rawText, file = null) {
+    const text = String(rawText ?? '').replace(/^\uFEFF/, '');
+    const head = text.trimStart()[0];
+    if (head === '{' || head === '[') {
+      let json;
+      try { json = JSON.parse(text); } catch { throw { code: 'backup_invalid' }; }
+      if (json?.app === 'gamedex') {
+        const f = file || new File([text], 'gamedex-backup.json', { type: 'application/json' });
+        handoff.file = f;
+        location.hash = '#/backup';
+        return 'handoff';
       }
+      if (isGoogleTakeout(json)) {
+        const { items } = extractTakeoutCandidates(json);
+        if (!items.length) throw { code: 'backup_invalid' };
+        const selected = new Set();
+        items.forEach((it, idx) => { if (it.preselected) selected.add(idx); });
+        takeout = { items, selected, filter: '' };
+        phase = 'takeout';
+        return 'takeout';
+      }
+      if (isSyncJson(json)) {
+        const rows = await parseSyncJson(json, {
+          defaultStore: defaultStore || undefined,
+          resolveStore: customStoreFromText,
+          ensureCustomStore: ensureStore,
+        });
+        await buildPreview(rows, [], 'api');
+        return 'preview';
+      }
+      if (json?.steam_cache) {
+        await buildPreview(parseSteamCache(json), [], 'backup');
+        return 'preview';
+      }
+      throw { code: 'backup_invalid' };
+    }
+    const { rows, errors } = parseCsv(text, { defaultStore: defaultStore || undefined, resolveStore: customStoreFromText });
+    if (!rows.length && errors.length) throw { code: errors[0].code };
+    await buildPreview(rows, errors, 'csv');
+    return 'preview';
+  }
+
+  async function onFile(file) {
+    error = null; phase = 'working'; render();
+    let outcome = null;
+    try {
+      outcome = await parseTextInput(await file.text(), file);
     } catch (e) { phase = 'idle'; error = e?.code || 'backup_invalid'; }
-    if (!disposed) render();
+    if (outcome !== 'handoff' && !disposed) render(outcome === 'preview' ? '[data-act="confirm"]' : outcome === 'takeout' ? '#tk-search' : null);
+  }
+
+  async function onPasteRun() {
+    pasteDraft = root.querySelector('#imp-paste')?.value || '';
+    if (!pasteDraft.trim()) { error = 'csv_empty'; render('#imp-paste'); return; }
+    error = null; phase = 'working'; render();
+    let outcome = null;
+    try {
+      outcome = await parseTextInput(pasteDraft, null);
+      if (outcome) { pasteDraft = ''; pasteOpen = false; }
+    } catch (e) { phase = 'idle'; error = e?.code || 'backup_invalid'; }
+    if (outcome !== 'handoff' && !disposed) render(outcome === 'preview' ? '[data-act="confirm"]' : outcome === 'takeout' ? '#tk-search' : '#imp-paste');
+  }
+
+  async function confirmTakeout() {
+    if (!takeout || takeout.selected.size === 0) {
+      error = 'takeout_empty';
+      render('[data-act="tk-confirm"]');
+      return;
+    }
+    error = null; phase = 'working'; render();
+    try {
+      const storeId = defaultStore || (await ensureStore('Google Play', 105));
+      const titles = [...takeout.selected].sort((a, b) => a - b).map((idx) => takeout.items[idx].title);
+      takeout = null;
+      await buildPreview(takeoutToIncoming(titles, storeId), [], 'backup');
+    } catch (e) { phase = 'idle'; error = e?.code || 'idb_unavailable'; }
+    if (!disposed) render(error ? null : '[data-act="confirm"]');
   }
 
   async function confirm() {
     phase = 'applying'; error = null; render();
     try {
-      const { plan, steam } = pending;
+      const { plan, syncedStores } = pending;
       await applyMerge(plan);
-      if (steam) await db.setMeta('lastSteamSync', new Date().toISOString());
+      const now = new Date().toISOString();
+      for (const k of syncedStores || []) {
+        if (SYNC_META_KEYS[k]) await db.setMeta(SYNC_META_KEYS[k], now);
+      }
+      await refreshCloudState().catch(() => {});
       doneInfo = { new: plan.counts.new, updated: plan.counts.updated, merged: plan.counts.merged };
       pending = null;
       phase = 'done';
-      covers = { missing: await countMissingCovers(), running: false, done: 0, total: 0, result: null, error: null, choice: null };
+      covers = { missing: await countMissingCovers(), running: false, done: 0, total: 0, result: null, error: null, choice: null, review: null };
+      info.missing = await countMissingDetails().catch(() => 0);
     } catch (e) { phase = 'preview'; error = e?.code || 'idb_unavailable'; }
     if (!disposed) render(phase === 'done' ? 'h1' : null);
   }
@@ -350,7 +576,7 @@ export function mountImport(root, query) {
       const games = await db.getAllGames();
       cc.total = pendingCovers(games).length;
       render('[data-act="saved-cancel"]');
-      await db.setMeta('coverCache', true); // a partir daqui as capas novas também são guardadas sozinhas
+      await db.setMeta('coverCache', true);
       cc.result = await queueSaveCovers(games, {
         signal: abortCc.signal,
         onProgress: (p) => { cc.done = p.done; cc.total = p.total; if (!disposed) render('[data-act="saved-cancel"]'); },
@@ -397,16 +623,17 @@ export function mountImport(root, query) {
     const doubts = covers.result?.ambiguous ?? [];
     if (doubts.length && !covers.result.cancelled) covers.review = { list: doubts, i: 0, items: doubts[0].items.slice(), loading: false, noMore: false, error: null, term: null };
     covers.missing = await countMissingCovers().catch(() => 0);
+    await countSavedCovers().catch(() => {});
     if (!disposed) render(covers.review ? 'h3.state__title' : null);
   }
 
-  /** Passa para o próximo jogo da revisão (ou encerra e mostra o resumo). */
   async function nextReview() {
     const r = covers.review;
     r.i++;
     if (r.i >= r.list.length) {
       covers.review = null;
       covers.missing = await countMissingCovers().catch(() => 0);
+      await countSavedCovers().catch(() => {});
       if (!disposed) render('h1');
       return;
     }
@@ -449,17 +676,35 @@ export function mountImport(root, query) {
     if (e.key === 'Enter' && e.target.id === 'rv-term') { e.preventDefault(); reviewMore(); }
   });
 
+  root.addEventListener('input', (e) => {
+    if (e.target.id === 'imp-paste') pasteDraft = e.target.value;
+    if (e.target.id === 'tk-search' && takeout) {
+      takeout.filter = e.target.value;
+      const pos = e.target.selectionStart;
+      render('#tk-search');
+      const inp = /** @type {HTMLInputElement|null} */ (root.querySelector('#tk-search'));
+      if (inp && pos != null) inp.setSelectionRange(pos, pos);
+    }
+  });
+
   root.addEventListener('click', (e) => {
     const b = e.target.closest('[data-act]');
     if (!b || b.disabled) return;
     const a = b.dataset.act;
-    if (a === 'steam') syncSteam();
+    if (a === 'sync-one') syncStores([b.dataset.store]);
+    else if (a === 'sync-all') syncStores(['steam', 'epic', 'gog', 'amazon'].filter((k) => cloud[k].ready));
+    else if (a === 'local-sync') syncLocalBridge();
+    else if (a === 'paste-toggle') { pasteOpen = !pasteOpen; render(pasteOpen ? '#imp-paste' : '[data-act="paste-toggle"]'); }
+    else if (a === 'paste-run') onPasteRun();
+    else if (a === 'tk-all' && takeout) { takeoutVisibleIndices().forEach((idx) => takeout.selected.add(idx)); error = null; render('[data-act="tk-all"]'); }
+    else if (a === 'tk-none' && takeout) { takeoutVisibleIndices().forEach((idx) => takeout.selected.delete(idx)); render('[data-act="tk-none"]'); }
+    else if (a === 'tk-confirm') confirmTakeout();
     else if (a === 'confirm') confirm();
     else if (a === 'cancel') reset();
     else if (a === 'again') reset();
     else if (a === 'template') {
       const lang = b.dataset.lang || getLang();
-      const blob = new Blob(['﻿', templateCsv(lang)], { type: 'text/csv;charset=utf-8' });
+      const blob = new Blob(['\uFEFF', templateCsv(lang)], { type: 'text/csv;charset=utf-8' });
       const url = URL.createObjectURL(blob);
       const a2 = document.createElement('a');
       a2.href = url; a2.download = `gamedex-template-${lang}.csv`;
@@ -482,16 +727,21 @@ export function mountImport(root, query) {
   });
   root.addEventListener('change', (e) => {
     if (e.target.id === 'imp-store') { defaultStore = e.target.value; return; }
+    if (e.target.dataset?.tkIdx !== undefined && takeout) {
+      const idx = Number(e.target.dataset.tkIdx);
+      if (e.target.checked) takeout.selected.add(idx); else takeout.selected.delete(idx);
+      const btn = root.querySelector('[data-act="tk-confirm"]');
+      if (btn) btn.textContent = t('import.takeout.continue', { n: formatNumber(takeout.selected.size) });
+      return;
+    }
     if (e.target.id === 'imp-file' && e.target.files[0]) onFile(e.target.files[0]);
   });
-  // o rótulo-botão do arquivo é focável: Enter/Espaço abrem o seletor
   root.addEventListener('keydown', (e) => {
     const l = e.target.closest?.('[data-role="file-label"]');
     if (l && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); root.querySelector('#imp-file').click(); }
   });
 
-  Promise.all([db.getMeta('lastSteamSync'), workerUrl(), steamCreds()]).then(([v, url, creds]) => {
-    lastSync = v || null; steamReady = !!(url && creds);
+  refreshCloudState().then(() => {
     if (!disposed && phase === 'idle') render(csvFocus ? '[data-role="file-label"]' : null);
   }).catch(() => {});
   countSavedCovers().then(() => { if (!disposed && phase === 'idle' && !cc.running) render(); }).catch(() => {});

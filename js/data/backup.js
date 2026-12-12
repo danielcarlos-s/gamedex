@@ -58,7 +58,10 @@ const nowIso = () => new Date().toISOString();
  * @returns {Promise<{app: string, schemaVersion: number, exportedAt: string, games: Game[], meta: Record<string, any>}>}
  */
 async function buildBackup(options = {}) {
-  const [games, lastSteamSync, steamId, steamKey, theme, customStores, workerUrl] = await Promise.all([getAllGames(), getMeta('lastSteamSync'), getMeta('steamId'), getMeta('steamKey'), getMeta('theme'), getMeta('customStores'), getMeta('workerUrl')]);
+  const [games, lastSteamSync, steamId, steamKey, theme, customStores, workerUrl, gogAuth, epicAuth, amazonAuth] = await Promise.all([
+    getAllGames(), getMeta('lastSteamSync'), getMeta('steamId'), getMeta('steamKey'), getMeta('theme'),
+    getMeta('customStores'), getMeta('workerUrl'), getMeta('gogAuth'), getMeta('epicAuth'), getMeta('amazonAuth'),
+  ]);
   /** @type {Record<string, any>} */ const meta = { lastSteamSync };
   if (steamId) meta.steamId = steamId;
   if (theme === 'light' || theme === 'dark') meta.theme = theme;
@@ -66,6 +69,9 @@ async function buildBackup(options = {}) {
   const stores = sanitizeStores(customStores);
   if (stores.length) meta.customStores = stores;
   if (options.includeKey && steamKey) meta.steamKeyEnc = await encryptSecret(steamKey, options.password || '');
+  if (options.includeKey && (gogAuth || epicAuth || amazonAuth)) {
+    meta.storeAuthEnc = await encryptSecret(JSON.stringify({ gogAuth, epicAuth, amazonAuth }), options.password || '');
+  }
   return { app: APP, schemaVersion: SCHEMA_VERSION, exportedAt: nowIso(), games, meta };
 }
 
@@ -130,11 +136,13 @@ async function readBackup(file) {
   const sync = data.meta?.lastSteamSync;
   const sid = data.meta?.steamId;
   const keyEnc = data.meta?.steamKeyEnc;
+  const storeAuthEnc = data.meta?.storeAuthEnc;
   return {
     games: data.games,
     lastSteamSync: typeof sync === 'string' ? sync : null,
     steamId: typeof sid === 'string' && /^\d{17}$/.test(sid) ? sid : null,
     steamKeyEnc: keyEnc && typeof keyEnc === 'object' ? keyEnc : null,
+    storeAuthEnc: storeAuthEnc && typeof storeAuthEnc === 'object' ? storeAuthEnc : null,
     theme: data.meta?.theme === 'light' || data.meta?.theme === 'dark' ? data.meta.theme : null,
     customStores: data.meta?.customStores,
     workerUrl: isHttpUrl(data.meta?.workerUrl) ? data.meta.workerUrl : null,
@@ -149,8 +157,8 @@ async function readBackup(file) {
 export async function backupHasKey(file) {
   try {
     const text = typeof file === 'string' ? file : await file.text();
-    const k = JSON.parse(text.replace(/^\uFEFF/, ''))?.meta?.steamKeyEnc;
-    return !!k && typeof k === 'object';
+    const m = JSON.parse(text.replace(/^\uFEFF/, ''))?.meta;
+    return (!!m?.steamKeyEnc && typeof m.steamKeyEnc === 'object') || (!!m?.storeAuthEnc && typeof m.storeAuthEnc === 'object');
   } catch {
     return false;
   }
@@ -283,12 +291,18 @@ export function planBackupMerge(existing, fileGames, now = nowIso()) {
  */
 export async function importBackup(file, mode, options = {}) {
   if (mode !== 'replace' && mode !== 'merge') throw { code: 'bad_request' };
-  const { games, lastSteamSync, steamId, steamKeyEnc, theme, customStores, workerUrl } = await readBackup(file);
+  const { games, lastSteamSync, steamId, steamKeyEnc, storeAuthEnc, theme, customStores, workerUrl } = await readBackup(file);
   const plainKey = steamKeyEnc && options.password ? await decryptSecret(steamKeyEnc, options.password) : null;
+  const plainStores = storeAuthEnc && options.password ? JSON.parse(await decryptSecret(storeAuthEnc, options.password)) : null;
   const steam = async () => {
-    /** @type {{id: boolean, key: 'none'|'restored'|'skipped'}} */ const r = { id: false, key: steamKeyEnc ? 'skipped' : 'none' };
+    /** @type {{id: boolean, key: 'none'|'restored'|'skipped'}} */ const r = { id: false, key: (steamKeyEnc || storeAuthEnc) ? 'skipped' : 'none' };
     if (steamId && (mode === 'replace' || !(await getMeta('steamId')))) { await setMeta('steamId', steamId); r.id = true; }
     if (plainKey && (mode === 'replace' || !(await getMeta('steamKey')))) { await setMeta('steamKey', plainKey); r.key = 'restored'; }
+    if (plainStores && typeof plainStores === 'object') {
+      for (const k of ['gogAuth', 'epicAuth', 'amazonAuth']) {
+        if (plainStores[k] && (mode === 'replace' || !(await getMeta(k)))) { await setMeta(k, plainStores[k]); r.key = 'restored'; }
+      }
+    }
     return r;
   };
   /** @returns {Promise<'light'|'dark'|null>} o tema restaurado (ou null) */

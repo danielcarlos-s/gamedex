@@ -170,6 +170,19 @@ export async function deleteStore(id, games) {
 }
 
 /**
+ * Devolve o `id` de uma loja criada existente (pelo nome) ou a cria agora se ainda não existir.
+ * @param {string} name
+ * @param {number} [hue]
+ * @returns {Promise<string>}
+ */
+export async function ensureStore(name, hue = 280) {
+  const existing = customStoreFromText(name);
+  if (existing) return existing;
+  const created = await createStore(name, CUSTOM_HUES.includes(hue) ? hue : CUSTOM_HUES[0]);
+  return created.id;
+}
+
+/**
  * Usado pelo backup: grava a lista como está (`replace`) ou junta só as lojas que ainda não existem (`merge`).
  * @param {unknown} incoming lista vinda do arquivo (é validada)
  * @param {'replace'|'merge'} mode

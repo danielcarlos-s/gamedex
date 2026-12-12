@@ -11,7 +11,11 @@
 //                             sem nenhum dos dois responde { items: [], configured: false }.
 //   /steam/details?appid=N&lang=pt|en → gênero, desenvolvedora e ano (loja da Steam, appdetails)
 //   /steam/achievements?appid=N       → conquistas feitas/total do dono (X-Steam-Key + X-Steam-Id, como /steam/owned)
+// Rotas (POST, via stores-proxy.js):
+//   /gog/auth, /gog/owned, /epic/auth, /epic/owned, /epic/catalog, /amazon/auth, /amazon/owned
 // Erros: { "error": "<codigo>" } com os códigos da seção 6.4.
+
+import { handleStorePost } from './stores-proxy.js';
 
 /**
  * @typedef {object} Env
@@ -53,7 +57,7 @@ function allowedOrigins(env) {
 function corsHeaders(origin) {
   return {
     'Access-Control-Allow-Origin': origin,
-    'Access-Control-Allow-Methods': 'GET, OPTIONS',
+    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type, X-Steam-Key, X-Steam-Id, X-Sgdb-Key',
     'Access-Control-Max-Age': '86400',
     Vary: 'Origin',
@@ -298,9 +302,13 @@ export async function handle(request, env) {
   const headers = corsHeaders(origin);
 
   if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers });
+  const url = new URL(request.url);
+  if (request.method === 'POST') {
+    const storeRes = await handleStorePost(url.pathname, request, headers);
+    return storeRes ?? json({ error: 'not_found' }, 404, headers);
+  }
   if (request.method !== 'GET') return json({ error: 'not_found' }, 404, headers);
 
-  const url = new URL(request.url);
   try {
     if (url.pathname === '/steam/owned') return await owned(request, env, headers);
     if (url.pathname === '/steam/search') return await search(url, headers);
