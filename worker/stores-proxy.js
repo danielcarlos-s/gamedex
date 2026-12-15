@@ -11,7 +11,8 @@
 //   /amazon/owned   { refreshToken, serial }                    → { count, fetchedAt, games }
 
 const SEARCH_TTL = 7 * 24 * 60 * 60;
-const MAX_BODY_BYTES = 65536;
+const MAX_BODY_BYTES = 262144;
+const MAX_TOKEN_LEN = 32768;
 
 // Credenciais públicas dos clientes oficiais (mesmas usadas por Heroic / Legendary / Lutris / Nile).
 const GOG_CLIENT_ID = '46899977096215655';
@@ -110,7 +111,7 @@ export function parseGogCode(raw) {
       code = m ? decodeURIComponent(m[1]) : '';
     }
   }
-  return /^[A-Za-z0-9._~-]{6,512}$/.test(code) ? code : null;
+  return /^[A-Za-z0-9._~-]{6,4096}$/.test(code) ? code : null;
 }
 
 /**
@@ -174,7 +175,7 @@ async function gogOwnedByIds(accessToken) {
  */
 async function gogOwned(body, headers) {
   const rt = typeof body.refreshToken === 'string' ? body.refreshToken.trim() : '';
-  if (rt.length < 6 || rt.length > 2048) return jsonNoStore({ error: 'bad_request' }, 400, headers);
+  if (rt.length < 6 || rt.length > MAX_TOKEN_LEN) return jsonNoStore({ error: 'bad_request' }, 400, headers);
 
   const tokRes = await safeFetch('https://auth.gog.com/token?' + new URLSearchParams({
     client_id: GOG_CLIENT_ID,
@@ -250,7 +251,7 @@ export function parseEpicCode(raw) {
       code = m ? m[1] : '';
     }
   }
-  return /^[A-Za-z0-9]{16,128}$/.test(code) ? code : null;
+  return /^[A-Za-z0-9._~-]{16,1024}$/.test(code) ? code : null;
 }
 
 /**
@@ -377,7 +378,7 @@ async function epicAuth(body, headers) {
  */
 async function epicOwned(body, headers) {
   const rt = typeof body.refreshToken === 'string' ? body.refreshToken.trim() : '';
-  if (rt.length < 8 || rt.length > 2048) return jsonNoStore({ error: 'bad_request' }, 400, headers);
+  if (rt.length < 8 || rt.length > MAX_TOKEN_LEN) return jsonNoStore({ error: 'bad_request' }, 400, headers);
 
   const tokRes = await safeFetch(EPIC_OAUTH, {
     method: 'POST',
@@ -502,23 +503,23 @@ async function epicOwned(body, headers) {
 async function epicCatalog(body, headers) {
   const token = typeof body.catalogToken === 'string' ? body.catalogToken.trim() : '';
   const batches = Array.isArray(body.batches) ? body.batches : null;
-  if (!token || token.length > 4096 || !batches || batches.length === 0 || batches.length > 35) {
+  if (!token || token.length > MAX_TOKEN_LEN || !batches || batches.length === 0 || batches.length > 35) {
     return jsonNoStore({ error: 'bad_request' }, 400, headers);
   }
   const clean = [];
   for (const b of batches) {
     const ns = String(b?.namespace ?? '').trim();
     const items = (Array.isArray(b?.items) ? b.items : [])
-      .filter((/** @type {any} */ i) => /^[A-Za-z0-9_-]{4,128}$/.test(String(i?.catalogItemId ?? '')))
+      .filter((/** @type {any} */ i) => /^[^\s/?#]{1,256}$/.test(String(i?.catalogItemId ?? '')))
       .slice(0, 50)
       .map((/** @type {any} */ i) => ({
         catalogItemId: String(i.catalogItemId),
         appName: String(i.appName || i.catalogItemId),
         platforms: (Array.isArray(i.platforms) ? i.platforms : []).filter((/** @type {any} */ p) => p === 'pc' || p === 'android'),
       }));
-    if (/^[A-Za-z0-9_-]{2,128}$/.test(ns) && items.length) clean.push({ namespace: ns, items });
+    if (/^[^\s/?#]{1,256}$/.test(ns) && items.length) clean.push({ namespace: ns, items });
   }
-  if (!clean.length) return jsonNoStore({ error: 'bad_request' }, 400, headers);
+  if (!clean.length) return jsonNoStore({ games: [] }, 200, headers);
   const games = await fetchEpicCatalogGroups(token, clean);
   return jsonNoStore({ games }, 200, headers);
 }
@@ -545,7 +546,7 @@ export function parseAmazonCode(raw) {
       code = m ? decodeURIComponent(m[1]) : '';
     }
   }
-  return /^[A-Za-z0-9._~|-]{8,512}$/.test(code) ? code : null;
+  return /^[A-Za-z0-9._~|-]{6,4096}$/.test(code) ? code : null;
 }
 
 /**
@@ -567,7 +568,7 @@ async function amazonAuth(body, headers) {
   const clientId = typeof body.clientId === 'string' ? body.clientId.trim() : '';
   const codeVerifier = typeof body.codeVerifier === 'string' ? body.codeVerifier.trim() : '';
   const serial = typeof body.serial === 'string' ? body.serial.trim() : '';
-  if (!code || !/^[0-9a-fA-F]{32,160}$/.test(clientId) || !/^[A-Za-z0-9_-]{32,128}$/.test(codeVerifier) || !/^[0-9A-Fa-f]{16,64}$/.test(serial)) {
+  if (!code || !/^[0-9a-fA-F]{16,256}$/.test(clientId) || !/^[A-Za-z0-9._~-]{16,256}$/.test(codeVerifier) || serial.length < 4 || serial.length > 128 || /\s/.test(serial)) {
     return jsonNoStore({ error: 'bad_request' }, 400, headers);
   }
 
@@ -619,7 +620,7 @@ async function amazonAuth(body, headers) {
 async function amazonOwned(body, headers) {
   const rt = typeof body.refreshToken === 'string' ? body.refreshToken.trim() : '';
   const serial = typeof body.serial === 'string' ? body.serial.trim() : '';
-  if (rt.length < 8 || rt.length > 2048 || !/^[0-9A-Za-z_-]{8,64}$/.test(serial)) {
+  if (rt.length < 8 || rt.length > MAX_TOKEN_LEN || serial.length < 4 || serial.length > 128 || /\s/.test(serial)) {
     return jsonNoStore({ error: 'bad_request' }, 400, headers);
   }
 

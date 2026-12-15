@@ -304,9 +304,10 @@ test('worker: /gog/auth e /gog/owned trocam código da URL, paginam biblioteca e
 
 test('worker: /epic/auth e /epic/owned detectam jogos de PC e Android (Epic Mobile) e filtram DLC/Unreal', async () => {
   const CODE = 'abcdef0123456789abcdef0123456789';
+  const LONG_JWT = 'eg1~' + 'a'.repeat(4500);
   await withFetch((u) => {
     if (u.includes('/account/api/oauth/token')) {
-      return jsonRes({ access_token: 'EPIC_AT', refresh_token: 'EPIC_RT_NEW', displayName: 'Daniel' });
+      return jsonRes({ access_token: LONG_JWT, refresh_token: LONG_JWT, displayName: 'Daniel' });
     }
     if (u.includes('/assets/Windows')) {
       return jsonRes([
@@ -344,12 +345,12 @@ test('worker: /epic/auth e /epic/owned detectam jogos de PC e Android (Epic Mobi
   }, async () => {
     const auth = await handle(postReq('/epic/auth', { code: `{"redirectUrl":"https://epic","authorizationCode":"${CODE}"}` }), env);
     assert.equal(auth.status, 200);
-    assert.deepEqual(await auth.json(), { refreshToken: 'EPIC_RT_NEW', displayName: 'Daniel' });
+    assert.deepEqual(await auth.json(), { refreshToken: LONG_JWT, displayName: 'Daniel' });
 
-    const owned = await handle(postReq('/epic/owned', { refreshToken: 'EPIC_RT_OLD' }), env);
+    const owned = await handle(postReq('/epic/owned', { refreshToken: LONG_JWT }), env);
     assert.equal(owned.status, 200);
     const b = await owned.json();
-    assert.equal(b.refreshToken, 'EPIC_RT_NEW');
+    assert.equal(b.refreshToken, LONG_JWT);
     const byId = Object.fromEntries(b.games.map((/** @type {any} */ g) => [g.id, g]));
     assert.equal(b.count, 3, 'DLC e Unreal Engine filtrados');
     assert.deepEqual(byId.BloonsTD6.platforms, ['android', 'pc']);
@@ -357,6 +358,13 @@ test('worker: /epic/auth e /epic/owned detectam jogos de PC e Android (Epic Mobi
     assert.deepEqual(byId.AlanWake2.platforms, ['pc']);
     assert.equal(byId.AlanWake2.year, 2023);
     assert.deepEqual(byId.KOTOR_Android.platforms, ['android']);
+
+    const cat = await handle(postReq('/epic/catalog', {
+      catalogToken: LONG_JWT,
+      batches: [{ namespace: 'ns_pc', items: [{ catalogItemId: 'cid_pc', appName: 'AlanWake2', platforms: ['pc'] }] }],
+    }), env);
+    assert.equal(cat.status, 200);
+    assert.equal((await cat.json()).games[0].id, 'AlanWake2');
   });
 });
 
