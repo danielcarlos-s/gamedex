@@ -260,8 +260,23 @@ async function sgdbGet(path, key) {
 }
 
 /**
- * /sgdb/search: até 5 jogos do SteamGridDB, cada um com a capa retrato (600x900 ou 342x482) estática mais bem votada.
- * Jogo sem capa retrato fica de fora. Sem chave: 200 com `configured: false` (o app segue só com a Steam).
+ * Escolhe a melhor grade estática https da resposta do SteamGridDB.
+ * @param {any[]} list
+ * @param {boolean} [portraitOnly]
+ * @returns {any|undefined}
+ */
+function pickBestGrid(list, portraitOnly = false) {
+  const votes = (/** @type {any} */ x) => (Number(x?.upvotes) || 0) - (Number(x?.downvotes) || 0);
+  return (Array.isArray(list) ? list : [])
+    .filter((/** @type {any} */ x) => typeof x?.url === 'string' && x.url.startsWith('https://')
+      && (!portraitOnly || !x.width || !x.height || Number(x.height) >= Number(x.width) * 0.9))
+    .sort((/** @type {any} */ a, /** @type {any} */ b) => votes(b) - votes(a))[0]; // sort estável: sem votos, vale a ordem do SteamGridDB
+}
+
+/**
+ * /sgdb/search: até 5 jogos do SteamGridDB, cada um com a capa retrato (600x900, 660x930 ou 342x482) estática mais bem votada.
+ * Aceita `?appid=N` opcional para consulta direta por AppID Steam e faz fallback sem filtro de dimensões caso não ache retrato padrão.
+ * Sem chave: 200 com `configured: false` (o app segue só com a Steam).
  * @param {URL} url
  * @param {Request} request
  * @param {Env} env
@@ -271,22 +286,43 @@ async function sgdbGet(path, key) {
 async function sgdbSearch(url, request, env, headers) {
   const term = (url.searchParams.get('term') || '').trim();
   if (!term || term.length > MAX_TERM) return json({ error: 'bad_request' }, 400, headers);
+  const appid = (url.searchParams.get('appid') || '').trim();
   const sent = (request.headers.get('X-Sgdb-Key') || '').trim();
   if (sent && !SGDB_KEY_RE.test(sent)) return json({ error: 'bad_request' }, 400, headers);
   const key = sent || (env.STEAMGRIDDB_KEY || '').trim();
   if (!key) return json({ items: [], configured: false }, 200, headers);
-  const games = (await sgdbGet('/search/autocomplete/' + encodeURIComponent(term), key))
-    .filter((/** @type {any} */ g) => Number.isInteger(g?.id))
-    .slice(0, SGDB_GAMES);
+
+  const dims = 'dimensions=600x900,660x930,342x482&types=static&nsfw=false&humor=false';
+  const [gamesRaw, steamGridRaw] = await Promise.all([
+    sgdbGet('/search/autocomplete/' + encodeURIComponent(term), key),
+    appid && APPID_RE.test(appid) ? sgdbGet(`/grids/steam/${appid}?${dims}`, key).catch(() => []) : Promise.resolve(null),
+  ]);
+  const games = gamesRaw.filter((/** @type {any} */ g) => Number.isInteger(g?.id)).slice(0, SGDB_GAMES);
   const grids = await Promise.all(games.map((/** @type {any} */ g) =>
-    sgdbGet(`/grids/game/${g.id}?dimensions=600x900,342x482&types=static&nsfw=false&humor=false`, key).catch(() => [])));
+    sgdbGet(`/grids/game/${g.id}?${dims}`, key).catch(() => [])));
+
   const items = [];
-  for (let i = 0; i < games.length; i++) {
-    const votes = (/** @type {any} */ x) => (Number(x?.upvotes) || 0) - (Number(x?.downvotes) || 0);
-    const grid = grids[i].filter((/** @type {any} */ x) => typeof x?.url === 'string' && x.url.startsWith('https://'))
-      .sort((/** @type {any} */ a, /** @type {any} */ b) => votes(b) - votes(a))[0]; // sort estável: sem votos, vale a ordem do SteamGridDB
-    if (grid) items.push({ sgdbId: games[i].id, name: String(games[i].name ?? ''), coverUrl: grid.url });
+  const seenUrls = new Set();
+  const steamGrid = steamGridRaw ? pickBestGrid(steamGridRaw) : null;
+  if (steamGrid) {
+    seenUrls.add(steamGrid.url);
+    items.push({ sgdbId: 0, name: term, coverUrl: steamGrid.url });
   }
+
+  for (let i = 0; i < games.length; i++) {
+    const grid = pickBestGrid(grids[i]);
+    if (grid && !seenUrls.has(grid.url)) {
+      seenUrls.add(grid.url);
+      items.push({ sgdbId: games[i].id, name: String(games[i].name ?? ''), coverUrl: grid.url });
+    }
+  }
+
+  if (items.length === 0 && games.length > 0) {
+    const anyGrids = await sgdbGet(`/grids/game/${games[0].id}?types=static&nsfw=false&humor=false`, key).catch(() => []);
+    const fallback = pickBestGrid(anyGrids, true);
+    if (fallback) items.push({ sgdbId: games[0].id, name: String(games[0].name ?? ''), coverUrl: fallback.url });
+  }
+
   return json({ items, configured: true }, 200, { ...headers, 'Cache-Control': sent ? 'no-store' : `public, max-age=${SEARCH_TTL}` });
 }
 

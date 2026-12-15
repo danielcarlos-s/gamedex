@@ -405,3 +405,32 @@ test('worker: /amazon/auth e /amazon/owned registram LWA e paginam GetEntitlemen
     assert.equal(b.games[1].year, 2018);
   });
 });
+
+test('worker: /sgdb/search aceita appid Steam, inclui 660x930 e faz fallback sem filtro de dimensão para retrato custom', async () => {
+  const calls = await withFetch((u) => {
+    if (u.includes('/grids/steam/12345')) {
+      assert.ok(u.includes('660x930'));
+      return jsonRes({ data: [{ url: 'https://cdn2.steamgriddb.com/grid/steam_direct.png', upvotes: 5 }] });
+    }
+    if (u.includes('/search/autocomplete/')) return jsonRes({ data: [{ id: 77, name: 'Indie Quest' }] });
+    if (u.includes('/grids/game/77?dimensions=')) return jsonRes({ data: [] });
+    if (u.includes('/grids/game/77?types=static')) {
+      return jsonRes({ data: [
+        { url: 'https://cdn2.steamgriddb.com/grid/wide.png', width: 920, height: 430, upvotes: 99 },
+        { url: 'https://cdn2.steamgriddb.com/grid/custom_portrait.png', width: 800, height: 1200, upvotes: 2 },
+      ] });
+    }
+    return jsonRes({ data: [] });
+  }, async () => {
+    const r1 = await handle(req('/sgdb/search?term=DirectGame&appid=12345'), { ...env, STEAMGRIDDB_KEY: 'SGDBSECRET' });
+    assert.equal(r1.status, 200);
+    const b1 = await r1.json();
+    assert.equal(b1.items[0].coverUrl, 'https://cdn2.steamgriddb.com/grid/steam_direct.png');
+
+    const r2 = await handle(req('/sgdb/search?term=Indie%20Quest'), { ...env, STEAMGRIDDB_KEY: 'SGDBSECRET' });
+    assert.equal(r2.status, 200);
+    const b2 = await r2.json();
+    assert.deepEqual(b2.items, [{ sgdbId: 77, name: 'Indie Quest', coverUrl: 'https://cdn2.steamgriddb.com/grid/custom_portrait.png' }]);
+  });
+  assert.ok(calls.some((u) => u.includes('/grids/steam/12345')));
+});

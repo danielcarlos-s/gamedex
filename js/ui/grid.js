@@ -41,7 +41,7 @@ export function statusChip(status) {
 
 function coverHtml(game) {
   if (!game.coverUrl) return `<div class="cover-ph">${esc(game.title)}</div>`;
-  return `<img src="${esc(localCover(game.coverUrl))}" alt="" data-title="${esc(game.title)}" loading="lazy" decoding="async" ${game.coverAppId ? `data-appid="${esc(game.coverAppId)}"` : ''}>`;
+  return `<img src="${esc(localCover(game.coverUrl))}" alt="" data-title="${esc(game.title)}" loading="lazy" decoding="async" referrerpolicy="no-referrer" ${game.coverAppId ? `data-appid="${esc(game.coverAppId)}"` : ''}>`;
 }
 
 function cardHtml(g) {
@@ -88,26 +88,41 @@ export function renderGrid(games, mode = 'grid') {
 }
 
 /**
- * Fallback de capa (6.2): library_600x900_2x → header.jpg → placeholder. Nas listas de escolha de capa (`.cover-pick`),
- * a opção cuja imagem não existe de jeito nenhum (DLC, manual, trilha) é removida em vez de mostrar imagem quebrada.
+ * Fallback de capa (6.2): library_600x900_2x → library_600x900 → store_item_assets → header.jpg → placeholder.
+ * Nas listas de escolha de capa (`.cover-pick`), a opção cuja imagem não existe de jeito nenhum é removida.
+ * Se `opts.onBroken` for passado, avisa quando um card (`[data-id]`) cai para placeholder por imagem quebrada.
  * Ligar uma vez por container.
+ * @param {HTMLElement} container
+ * @param {{ onBroken?: (gameId: string) => void }} [opts]
  */
-export function bindCoverFallback(container) {
+export function bindCoverFallback(container, opts = {}) {
   container.addEventListener('error', (e) => {
     const img = e.target;
     if (!(img instanceof HTMLImageElement)) return;
     const appid = img.dataset.appid;
-    if (appid && !img.dataset.triedHeader && /library_600x900/.test(img.src)) {
+    if (!img.dataset.tried1x && /library_600x900_2x\.jpg/.test(img.src)) {
+      img.dataset.tried1x = '1';
+      img.src = img.src.replace('library_600x900_2x.jpg', 'library_600x900.jpg');
+      return;
+    }
+    if (appid && !img.dataset.triedShared && /library_600x900/.test(img.src)) {
+      img.dataset.triedShared = '1';
+      img.src = `https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/${encodeURIComponent(appid)}/library_600x900.jpg`;
+      return;
+    }
+    if (appid && !img.dataset.triedHeader) {
       img.dataset.triedHeader = '1';
       img.src = `https://cdn.cloudflare.steamstatic.com/steam/apps/${encodeURIComponent(appid)}/header.jpg`;
       return;
     }
     const pick = img.closest('.cover-pick');
     if (pick) { pick.remove(); return; }
-    const title = img.dataset.title ?? img.closest('.card, .lrow')?.querySelector('.card__title, .lrow__title')?.textContent ?? '';
+    const card = /** @type {HTMLElement|null} */ (img.closest('[data-id]'));
+    const title = img.dataset.title ?? card?.querySelector('.card__title, .lrow__title')?.textContent ?? '';
     const ph = document.createElement('div');
     ph.className = 'cover-ph';
     ph.textContent = title;
     img.replaceWith(ph);
+    if (card?.dataset?.id) opts.onBroken?.(card.dataset.id);
   }, true);
 }

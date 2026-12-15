@@ -36,6 +36,7 @@ import { steamCoverUrl, workerEndpoint } from './steam.js';
  * @property {string} [sgdbKey] chave do SteamGridDB do usuário (vai no cabeçalho; sem ela vale o secret do Worker, se houver)
  * @property {boolean} [sgdb] se a Steam não achar o jogo (ou o título não bater), tenta também o SteamGridDB (padrão false)
  * @property {boolean} [force] também refaz jogos que já têm `coverUrl` (nunca os com `coverManual`)
+ * @property {(url: string) => Promise<boolean>} [verifyImage] se informada, testa URLs antes de aceitar e cai para fallback/SGDB se 404
  * @property {(updated: Game[]) => Promise<void>} [save] grava os jogos alterados (padrão: `db.putGames`)
  */
 
@@ -54,6 +55,52 @@ const MAX_CONSECUTIVE_FAILURES = 3;
 /** Quantos jogos atualizados acumulam antes de gravar (um cancelamento perde no máximo isto). */
 const SAVE_EVERY = 20;
 const MAX_TERM = 100;
+const EXTRA_EDITION_SUFFIX = /\s(?:standard|special|gold|platinum|premium|brutal|royal|anniversary|legendary|collectors?|digital|directors?\s+cut|extended|pc|android|mobile|for\s+android|windows|mac)$/;
+
+/**
+ * Chave tolerante para comparação de capas: parte de `normalizeTitle` e remove sufixos comerciais comuns
+ * (Standard, Special, Gold, Legendary, Director's Cut, PC/Android etc.). Preserva "Remastered".
+ * @param {string} title
+ * @returns {string}
+ */
+export function coverMatchKey(title) {
+  let k = normalizeTitle(title);
+  for (;;) {
+    const shorter = k.replace(EXTRA_EDITION_SUFFIX, '');
+    if (shorter === k || !shorter) break;
+    k = shorter;
+  }
+  return k;
+}
+
+/**
+ * Verifica no navegador se uma URL de imagem realmente carrega (evita salvar capa 404/quebrada).
+ * Em ambiente sem `Image` (ex.: testes Node), resolve `true` por padrão.
+ * @param {string} url
+ * @param {number} [timeoutMs]
+ * @returns {Promise<boolean>}
+ */
+export function probeCoverUrl(url, timeoutMs = 7000) {
+  if (typeof url !== 'string' || !/^https?:\/\//.test(url)) return Promise.resolve(false);
+  if (typeof Image !== 'function') return Promise.resolve(true);
+  return new Promise((resolve) => {
+    const img = new Image();
+    let done = false;
+    const finish = (/** @type {boolean} */ ok) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      img.onload = null;
+      img.onerror = null;
+      resolve(ok);
+    };
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    img.referrerPolicy = 'no-referrer';
+    img.onload = () => finish(img.naturalWidth > 1);
+    img.onerror = () => finish(false);
+    img.src = url;
+  });
+}
 
 /** Palavras que marcam DLC/pacote/extra (a busca da Steam não diferencia DLC do jogo: tudo vem como `app`). */
 const NOISE = new Set(['dlc', 'pack', 'packs', 'season', 'pass', 'soundtrack', 'ost', 'artbook', 'bundle', 'upgrade', 'kit', 'skin', 'skins', 'cosmetic', 'cosmetics', 'demo', 'playtest', 'beta']);
@@ -137,14 +184,17 @@ const sgdbHeaders = (key) => ({ Accept: 'application/json', ...(key ? { 'X-Sgdb-
  * @param {string} workerUrl
  * @param {AbortSignal} [signal]
  * @param {string} [key] chave do SteamGridDB do usuário
+ * @param {number|null} [appid] appid Steam opcional para busca direta
  * @returns {Promise<CoverItem[]|null>}
  */
-export async function searchSgdb(title, workerUrl, signal, key) {
+export async function searchSgdb(title, workerUrl, signal, key, appid = null) {
   const term = String(title ?? '').trim().slice(0, MAX_TERM).trim();
   if (!term) return [];
-  /** @param {string} q @returns {Promise<CoverItem[]|null>} */
-  const ask = async (q) => {
-    const res = await fetch(workerEndpoint(workerUrl, '/sgdb/search') + '?' + new URLSearchParams({ term: q }), { headers: sgdbHeaders(key), signal });
+  /** @param {string} q @param {number|null} [aid] @returns {Promise<CoverItem[]|null>} */
+  const ask = async (q, aid = null) => {
+    const params = new URLSearchParams({ term: q });
+    if (Number.isInteger(aid) && /** @type {number} */ (aid) > 0) params.set('appid', String(aid));
+    const res = await fetch(workerEndpoint(workerUrl, '/sgdb/search') + '?' + params, { headers: sgdbHeaders(key), signal });
     const body = await res.json();
     if (!res.ok || !body) return [];
     if (body.configured === false) return null;
@@ -154,10 +204,12 @@ export async function searchSgdb(title, workerUrl, signal, key) {
       .map((/** @type {any} */ i) => ({ appid: null, name: String(i.name ?? ''), coverUrl: i.coverUrl, source: /** @type {'sgdb'} */ ('sgdb') }));
   };
   try {
-    let items = await ask(term);
+    let items = await ask(term, appid);
     // o autocomplete do SteamGridDB não acha "Jogo™: Game of the Year Edition": tenta de novo só com o título-base
     const plain = normalizeTitle(term);
     if (items && items.length === 0 && plain && plain !== term.toLowerCase()) items = await ask(plain);
+    const mk = coverMatchKey(term);
+    if (items && items.length === 0 && mk && mk !== plain && mk !== term.toLowerCase()) items = await ask(mk);
     return items ? items.slice(0, MAX_ITEMS + 3) : null;
   } catch (err) {
     if (/** @type {any} */ (err)?.name === 'AbortError') throw err;
@@ -181,15 +233,16 @@ export async function sgdbStatus(workerUrl, key) {
 }
 
 /**
- * Steam primeiro; se a Steam não achar o título exato, junta os resultados do SteamGridDB (itens da Steam antes, sem
- * repetir nome igual). Falha da Steam só propaga se o SteamGridDB também não trouxer nada.
+ * Steam primeiro; se a Steam não achar o título exato (ou `opts.includeAllSources` estiver ligado), junta os resultados
+ * do SteamGridDB. Falha da Steam só propaga se o SteamGridDB também não trouxer nada.
  * @param {string} title
  * @param {string} workerUrl
  * @param {AbortSignal} [signal]
  * @param {string} [sgdbKey]
+ * @param {{ includeAllSources?: boolean, appid?: number|null }} [opts]
  * @returns {Promise<CoverItem[]>}
  */
-export async function searchCoverAll(title, workerUrl, signal, sgdbKey) {
+export async function searchCoverAll(title, workerUrl, signal, sgdbKey, opts = {}) {
   /** @type {CoverItem[]} */ let steam = [];
   /** @type {any} */ let steamErr = null;
   try { steam = await searchCover(title, workerUrl, signal); } catch (err) {
@@ -197,15 +250,27 @@ export async function searchCoverAll(title, workerUrl, signal, sgdbKey) {
     steamErr = err;
   }
   // sem resultado (ou a Steam recusou o termo): tenta o título-base, sem símbolos como ">" e "_" nem a edição
+  const rawLower = String(title ?? '').trim().toLowerCase();
   const plain = normalizeTitle(String(title ?? ''));
-  if ((steamErr || !steam.length) && plain && plain !== String(title ?? '').trim().toLowerCase()) {
+  if ((steamErr || !steam.length) && plain && plain !== rawLower) {
     try { steam = await searchCover(plain, workerUrl, signal); steamErr = null; } catch (err) {
       if (/** @type {any} */ (err)?.name === 'AbortError') throw err;
     }
   }
-  const exact = steam.length > 0 && normalizeTitle(steam[0].name) === normalizeTitle(title);
-  const other = exact ? [] : (await searchSgdb(title, workerUrl, signal, sgdbKey)) ?? [];
+  const mk = coverMatchKey(String(title ?? ''));
+  if ((steamErr || !steam.length) && mk && mk !== plain && mk !== rawLower) {
+    try { steam = await searchCover(mk, workerUrl, signal); steamErr = null; } catch (err) {
+      if (/** @type {any} */ (err)?.name === 'AbortError') throw err;
+    }
+  }
+  const exact = !opts.includeAllSources && steam.length > 0
+    && (normalizeTitle(steam[0].name) === normalizeTitle(title) || (mk !== '' && coverMatchKey(steam[0].name) === mk));
+  const other = exact ? [] : (await searchSgdb(title, workerUrl, signal, sgdbKey, opts.appid)) ?? [];
   if (steamErr && !other.length) throw steamErr;
+  if (opts.includeAllSources) {
+    const seenUrls = new Set(steam.map((i) => i.coverUrl));
+    return refineCoverItems(title, [...steam, ...other.filter((i) => !seenUrls.has(i.coverUrl))]);
+  }
   const seen = new Set(steam.map((i) => normalizeTitle(i.name)));
   // mesma régua para as duas fontes: nome igual ao buscado primeiro; no empate, a Steam (vem antes na lista)
   return refineCoverItems(title, [...steam, ...other.filter((i) => !seen.has(normalizeTitle(i.name)))]);
@@ -286,7 +351,7 @@ function sleep(ms, signal) {
  * @returns {Promise<QueueCoversResult>}
  */
 export async function queueCovers(games, options) {
-  const { workerUrl, onProgress, onAmbiguous, signal, delayMs = 300, concurrency = 1, collectAmbiguous = false, force = false, sgdb = false, sgdbKey, save = putGames } = options;
+  const { workerUrl, onProgress, onAmbiguous, signal, delayMs = 300, concurrency = 1, collectAmbiguous = false, force = false, sgdb = false, sgdbKey, verifyImage, save = putGames } = options;
   /** @type {QueueCoversResult} */
   const result = { updated: [], ambiguous: [], skipped: 0, notFound: 0, failed: 0, cancelled: false };
   /** @type {Game[]} */
@@ -299,6 +364,41 @@ export async function queueCovers(games, options) {
     const batch = unsaved;
     unsaved = [];
     await save(batch);
+  };
+
+  const sameTitle = (/** @type {string} */ a, /** @type {string} */ b) => {
+    const na = normalizeTitle(a);
+    const nb = normalizeTitle(b);
+    if (na && na === nb) return true;
+    const ka = coverMatchKey(a);
+    const kb = coverMatchKey(b);
+    return ka !== '' && ka === kb;
+  };
+
+  const workingSteamPortrait = async (/** @type {string} */ url, /** @type {number|null} */ appid) => {
+    if (!verifyImage) return url;
+    if (await verifyImage(url)) return url;
+    if (appid != null) {
+      const candidates = [
+        `https://cdn.cloudflare.steamstatic.com/steam/apps/${appid}/library_600x900.jpg`,
+        `https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/${appid}/library_600x900.jpg`,
+      ];
+      for (const alt of candidates) {
+        if (alt !== url && await verifyImage(alt)) return alt;
+      }
+    }
+    return null;
+  };
+
+  const filterValidItems = async (/** @type {CoverItem[]} */ list) => {
+    if (!verifyImage) return list;
+    const checked = await Promise.all(list.map(async (it) => {
+      const okUrl = it.appid
+        ? await workingSteamPortrait(it.coverUrl, it.appid)
+        : ((await verifyImage(it.coverUrl)) ? it.coverUrl : null);
+      return okUrl ? { ...it, coverUrl: okUrl } : null;
+    }));
+    return /** @type {CoverItem[]} */ (checked.filter(Boolean));
   };
 
   const queue = games.filter((g) => !g.coverManual);
@@ -316,45 +416,68 @@ export async function queueCovers(games, options) {
 
     if (copy.coverUrl && !force) {
       result.skipped++;
-    } else if (copy.coverAppId != null && !copy.coverUrl) {
-      copy.coverUrl = steamCoverUrl(copy.coverAppId);
-      copy.updatedAt = new Date().toISOString();
-      result.updated.push(copy); unsaved.push(copy);
-      outcome = 'updated';
     } else {
-      if (requested) await sleep(delayMs, signal);
-      if (signal?.aborted) { result.cancelled = true; return; }
-      requested = true;
-      try {
-        const items = sgdb ? await searchCoverAll(copy.title, workerUrl, signal, sgdbKey) : await searchCover(copy.title, workerUrl, signal);
-        consecutiveFailures = 0;
-        /** @type {CoverItem|null} */
-        let pick = null;
-        if (items.length === 0) {
-          result.notFound++; outcome = 'not_found';
-        } else if (normalizeTitle(items[0].name) === (copy.titleKey || normalizeTitle(copy.title))) {
-          pick = items[0];
-          outcome = 'updated';
-        } else if (onAmbiguous) {
-          pick = (await onAmbiguous(game, items)) ?? null;
-          outcome = pick ? 'ambiguous-resolved' : 'skipped';
-          if (!pick) result.skipped++;
-        } else if (collectAmbiguous) {
-          result.ambiguous.push({ game, items });
-        } else {
-          result.skipped++;
-        }
-        if (pick) {
-          copy.coverUrl = pick.coverUrl;
-          copy.coverAppId = pick.appid ?? null;
-          if (outcome === 'ambiguous-resolved') copy.coverManual = true;
+      let resolvedDirect = false;
+      if (copy.coverAppId != null && !copy.coverUrl && !force) {
+        const directUrl = await workingSteamPortrait(steamCoverUrl(copy.coverAppId), copy.coverAppId);
+        if (directUrl) {
+          copy.coverUrl = directUrl;
           copy.updatedAt = new Date().toISOString();
           result.updated.push(copy); unsaved.push(copy);
+          outcome = 'updated';
+          resolvedDirect = true;
         }
-      } catch (err) {
-        if (/** @type {any} */ (err)?.name === 'AbortError') { result.cancelled = true; return; }
-        result.failed++; outcome = 'failed';
-        if (++consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) { fatal = { code: /** @type {any} */ (err)?.code ?? 'network' }; return; }
+      }
+      if (!resolvedDirect) {
+        if (requested) await sleep(delayMs, signal);
+        if (signal?.aborted) { result.cancelled = true; return; }
+        requested = true;
+        try {
+          const rawItems = sgdb
+            ? await searchCoverAll(copy.title, workerUrl, signal, sgdbKey, { appid: copy.coverAppId })
+            : await searchCover(copy.title, workerUrl, signal);
+          consecutiveFailures = 0;
+          let items = await filterValidItems(rawItems);
+          if (verifyImage && items.length === 0 && sgdb) {
+            const aid = rawItems[0]?.appid ?? copy.coverAppId;
+            const sgRaw = (await searchSgdb(copy.title, workerUrl, signal, sgdbKey, aid)) ?? [];
+            items = refineCoverItems(copy.title, await filterValidItems(sgRaw));
+          }
+          /** @type {CoverItem|null} */
+          let pick = null;
+          if (items.length === 0) {
+            if (verifyImage && copy.coverAppId != null) {
+              const hdr = `https://cdn.cloudflare.steamstatic.com/steam/apps/${copy.coverAppId}/header.jpg`;
+              if (await verifyImage(hdr)) {
+                pick = { appid: copy.coverAppId, name: copy.title, coverUrl: hdr };
+                outcome = 'updated';
+              }
+            }
+            if (!pick) { result.notFound++; outcome = 'not_found'; }
+          } else if (sameTitle(items[0].name, copy.title)) {
+            pick = items[0];
+            outcome = 'updated';
+          } else if (onAmbiguous) {
+            pick = (await onAmbiguous(game, items)) ?? null;
+            outcome = pick ? 'ambiguous-resolved' : 'skipped';
+            if (!pick) result.skipped++;
+          } else if (collectAmbiguous) {
+            result.ambiguous.push({ game, items });
+          } else {
+            result.skipped++;
+          }
+          if (pick) {
+            copy.coverUrl = pick.coverUrl;
+            copy.coverAppId = pick.appid ?? copy.coverAppId ?? null;
+            if (outcome === 'ambiguous-resolved') copy.coverManual = true;
+            copy.updatedAt = new Date().toISOString();
+            result.updated.push(copy); unsaved.push(copy);
+          }
+        } catch (err) {
+          if (/** @type {any} */ (err)?.name === 'AbortError') { result.cancelled = true; return; }
+          result.failed++; outcome = 'failed';
+          if (++consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) { fatal = { code: /** @type {any} */ (err)?.code ?? 'network' }; return; }
+        }
       }
     }
 

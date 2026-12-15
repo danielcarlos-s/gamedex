@@ -73,13 +73,41 @@ export function mountLibrary(root, query) {
   const addLink = root.querySelector('[data-role="add"]');
   const addCsv = root.querySelector('[data-role="add-csv"]');
   const offMenu = initDisclosure(root.querySelector('[data-menu]'));
-  bindCoverFallback(body);
   const state = parseState(query);
   let disposed = false;
   let seq = 0;
   let games = [];
   let panel = null;
   let confirmingDelete = false;
+  let ignoringSelfSave = false;
+  const brokenIds = new Set();
+  let brokenTimer = null;
+
+  async function flushBroken() {
+    brokenTimer = null;
+    if (disposed || !brokenIds.size) return;
+    const ids = new Set(brokenIds);
+    brokenIds.clear();
+    const batch = games
+      .filter((g) => ids.has(g.id) && g.coverUrl === null && !g.coverManual)
+      .map((g) => ({ ...structuredClone(g), updatedAt: new Date().toISOString() }));
+    if (!batch.length) return;
+    ignoringSelfSave = true;
+    try { await db.putGames(batch); } catch { /* segue com o placeholder na tela */ }
+    finally { ignoringSelfSave = false; }
+  }
+
+  bindCoverFallback(body, {
+    onBroken: (id) => {
+      if (navigator.onLine === false) return;
+      const g = games.find((x) => x.id === id);
+      if (!g || !g.coverUrl || g.coverManual) return;
+      g.coverUrl = null;
+      brokenIds.add(id);
+      clearTimeout(brokenTimer);
+      brokenTimer = setTimeout(flushBroken, 1500);
+    },
+  });
 
   function paint() {
     // aba de uma loja que deixou de existir (excluída) volta para "Todos"
@@ -143,9 +171,9 @@ export function mountLibrary(root, query) {
     autoSaveCovers(games);
   }
 
-  const off = db.onChange((ev) => { if (!ev || ev.type === 'games') load(); });
+  const off = db.onChange((ev) => { if (!ignoringSelfSave && (!ev || ev.type === 'games')) load(); });
   load();
-  return () => { disposed = true; off(); offMenu(); panel?.destroy(); };
+  return () => { disposed = true; clearTimeout(brokenTimer); off(); offMenu(); panel?.destroy(); };
 }
 
 let autoRunning = false;

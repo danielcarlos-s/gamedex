@@ -6,7 +6,7 @@ import { fetchOwned, parseSteamCache } from '../importers/steam.js';
 import { fetchGogOwned, fetchEpicOwned, fetchAmazonOwned, fetchLocalSync } from '../importers/stores-sync.js';
 import { isGoogleTakeout, extractTakeoutCandidates, takeoutToIncoming, isSyncJson, parseSyncJson } from '../importers/android.js';
 import { parseCsv, templateCsv } from '../importers/csv.js';
-import { queueCovers, searchCoverMore } from '../importers/covers.js';
+import { queueCovers, searchCoverMore, probeCoverUrl } from '../importers/covers.js';
 import { queueDetails, gamesToComplete } from '../importers/details.js';
 import { preloadCovers, queueSaveCovers, clearSavedCovers, pendingCovers } from '../data/cover-cache.js';
 import { WORKER_URL } from '../config.js';
@@ -39,7 +39,7 @@ export function mountImport(root, query) {
     amazon: { ready: false, last: null },
   };
   let defaultStore = allStoreIds().includes(query?.get('store')) ? query.get('store') : '';
-  let covers = { missing: 0, running: false, done: 0, total: 0, result: null, error: null, choice: null, review: null };
+  let covers = { missing: 0, totalGames: 0, running: false, checking: false, done: 0, total: 0, result: null, error: null, choice: null, review: null };
   let abort = null;
   let info = { missing: 0, running: false, done: 0, total: 0, result: null, error: null };
   let abortInfo = null;
@@ -223,7 +223,7 @@ export function mountImport(root, query) {
       </div></section>`;
   }
 
-  const pickHtml = (it, i) => `<button type="button" class="cover-pick cut-a-6 is-chamfered" data-act="review-pick" data-i="${i}" aria-label="${esc(t('game.cover.pick', { name: it.name }))}"><img src="${esc(it.coverUrl)}" alt="" ${it.appid ? `data-appid="${esc(it.appid)}"` : ''} loading="lazy"><span>${esc(it.name)}<small class="t-hint"> · ${esc(it.source === 'sgdb' ? 'SteamGridDB' : 'Steam')}</small></span></button>`;
+  const pickHtml = (it, i) => `<button type="button" class="cover-pick cut-a-6 is-chamfered" data-act="review-pick" data-i="${i}" aria-label="${esc(t('game.cover.pick', { name: it.name }))}"><img src="${esc(it.coverUrl)}" alt="" referrerpolicy="no-referrer" ${it.appid ? `data-appid="${esc(it.appid)}"` : ''} loading="lazy"><span>${esc(it.name)}<small class="t-hint"> · ${esc(it.source === 'sgdb' ? 'SteamGridDB' : 'Steam')}</small></span></button>`;
 
   function reviewHtml() {
     const r = covers.review;
@@ -250,13 +250,14 @@ export function mountImport(root, query) {
     if (c.review) return reviewHtml();
     if (c.running) {
       const pct = c.total ? Math.round((c.done / c.total) * 100) : 0;
+      const msgKey = c.checking ? 'import.covers.checking' : 'import.covers.progress';
       return `<section class="panel stack" aria-live="polite">
         <h2 class="t-section">${esc(t('import.covers.title'))}</h2>
         <div class="bar" role="progressbar" aria-valuemin="0" aria-valuemax="${c.total}" aria-valuenow="${c.done}" aria-label="${esc(t('import.covers.title'))}"><span style="width:${pct}%"></span></div>
-        <p class="t-data">${esc(t('import.covers.progress', { done: formatNumber(c.done), total: formatNumber(c.total) }))}</p>
+        <p class="t-data">${esc(t(msgKey, { done: formatNumber(c.done), total: formatNumber(c.total) }))}</p>
         ${c.choice ? `<div class="panel confirm" role="group" aria-labelledby="cv-t">
           <h3 class="state__title" id="cv-t">${esc(t('import.covers.ambiguous', { title: c.choice.game.title }))}</h3>
-          <div class="cover-results">${c.choice.items.map((it, i) => `<button type="button" class="cover-pick cut-a-6 is-chamfered" data-act="cover-choose" data-i="${i}" aria-label="${esc(t('game.cover.pick', { name: it.name }))}"><img src="${esc(it.coverUrl)}" alt="" ${it.appid ? `data-appid="${esc(it.appid)}"` : ''} loading="lazy"><span>${esc(it.name)}</span></button>`).join('')}</div>
+          <div class="cover-results">${c.choice.items.map((it, i) => `<button type="button" class="cover-pick cut-a-6 is-chamfered" data-act="cover-choose" data-i="${i}" aria-label="${esc(t('game.cover.pick', { name: it.name }))}"><img src="${esc(it.coverUrl)}" alt="" referrerpolicy="no-referrer" ${it.appid ? `data-appid="${esc(it.appid)}"` : ''} loading="lazy"><span>${esc(it.name)}</span></button>`).join('')}</div>
           <div class="row"><button type="button" class="btn cut-a-8 is-chamfered" data-act="cover-skip">${esc(t('import.covers.skip'))}</button></div></div>` : ''}
         <div class="row"><button type="button" class="btn cut-a-8 is-chamfered" data-act="cover-cancel">${esc(t('import.covers.cancel'))}</button></div>
       </section>`;
@@ -266,15 +267,21 @@ export function mountImport(root, query) {
       return `<section class="panel stack" role="status"><h2 class="t-section">${esc(t('import.covers.title'))}</h2>
         <p class="t-body">${esc(t(r.cancelled ? 'import.covers.result.cancelled' : 'import.covers.result', { updated: formatNumber(r.updated.length), skipped: formatNumber(r.skipped), notFound: formatNumber(r.notFound), failed: formatNumber(r.failed) }))}</p>
         ${c.error ? `<p class="field__error" role="alert">${icon('alert')} ${esc(t('err.' + c.error))}</p>` : ''}
-        ${c.missing ? `<p class="t-body measure">${esc(t('import.covers.remaining', { n: formatNumber(c.missing) }))}</p>
-        <div class="row"><button type="button" class="btn cut-a-8 is-chamfered" data-act="cover-start">${esc(t('import.covers.retry'))}</button></div>` : ''}</section>`;
+        ${c.missing ? `<p class="t-body measure">${esc(t('import.covers.remaining', { n: formatNumber(c.missing) }))}</p>` : ''}
+        <div class="row">
+          ${c.missing ? `<button type="button" class="btn cut-a-8 is-chamfered" data-act="cover-start">${esc(t('import.covers.retry'))}</button>` : ''}
+          ${c.totalGames > 0 ? `<button type="button" class="btn btn--ghost cut-a-8 is-chamfered" data-act="cover-fix-broken">${esc(t('import.covers.fix'))}</button>` : ''}
+        </div></section>`;
     }
     if (c.error) return `<section class="panel stack"><p class="field__error" role="alert">${icon('alert')} ${esc(t('err.' + c.error))}</p></section>`;
-    if (!c.missing) return '';
+    if (!c.missing && !c.totalGames) return '';
     return `<section class="panel stack">
       <h2 class="t-section">${esc(t('import.covers.title'))}</h2>
-      <p class="t-body measure">${esc(t('import.covers.text', { n: formatNumber(c.missing) }))}</p>
-      <div class="row"><button type="button" class="btn cut-a-8 is-chamfered" data-act="cover-start">${esc(t('import.covers.start'))}</button></div></section>`;
+      <p class="t-body measure">${esc(c.missing ? t('import.covers.text', { n: formatNumber(c.missing) }) : t('import.covers.text.all', { total: formatNumber(c.totalGames) }))}</p>
+      <div class="row">
+        ${c.missing ? `<button type="button" class="btn cut-a-8 is-chamfered" data-act="cover-start">${esc(t('import.covers.start'))}</button>` : ''}
+        ${c.totalGames > c.missing ? `<button type="button" class="btn btn--ghost cut-a-8 is-chamfered" data-act="cover-fix-broken">${esc(t('import.covers.fix'))}</button>` : ''}
+      </div></section>`;
   }
 
   function detailsHtml() {
@@ -521,7 +528,8 @@ export function mountImport(root, query) {
       doneInfo = { new: plan.counts.new, updated: plan.counts.updated, merged: plan.counts.merged };
       pending = null;
       phase = 'done';
-      covers = { missing: await countMissingCovers(), running: false, done: 0, total: 0, result: null, error: null, choice: null, review: null };
+      const counts = await countMissingCovers();
+      covers = { missing: counts.missing, totalGames: counts.totalGames, running: false, checking: false, done: 0, total: 0, result: null, error: null, choice: null, review: null };
       info.missing = await countMissingDetails().catch(() => 0);
     } catch (e) { phase = 'preview'; error = e?.code || 'idb_unavailable'; }
     if (!disposed) render(phase === 'done' ? 'h1' : null);
@@ -529,8 +537,9 @@ export function mountImport(root, query) {
 
   const needsCover = (g) => !g.coverUrl && !g.coverManual;
   async function countMissingCovers() {
-    if (!(await workerUrl())) return 0;
-    return (await db.getAllGames()).filter(needsCover).length;
+    if (!(await workerUrl())) return { missing: 0, totalGames: 0 };
+    const all = await db.getAllGames();
+    return { missing: all.filter(needsCover).length, totalGames: all.length };
   }
 
   async function countMissingDetails() {
@@ -603,13 +612,14 @@ export function mountImport(root, query) {
     const url = await workerUrl();
     const games = (await db.getAllGames()).filter(needsCover);
     abort = new AbortController();
-    covers = { ...covers, running: true, done: 0, total: games.length, result: null, error: null, choice: null };
+    covers = { ...covers, running: true, checking: false, done: 0, total: games.length, result: null, error: null, choice: null };
     render('[data-act="cover-cancel"]');
     try {
       covers.result = await queueCovers(games, {
         workerUrl: url,
         sgdb: true,
         sgdbKey: (await db.getMeta('sgdbKey').catch(() => null)) || undefined,
+        verifyImage: probeCoverUrl,
         signal: abort.signal,
         onProgress: (p) => { covers.done = p.done; covers.total = p.total; if (!disposed) render(covers.choice ? null : '[data-act="cover-cancel"]'); },
         concurrency: 4,
@@ -619,12 +629,49 @@ export function mountImport(root, query) {
       covers.error = e?.code || 'network';
       covers.result = { updated: [], skipped: 0, notFound: 0, failed: 0, cancelled: true };
     }
-    covers.running = false; covers.choice = null; abort = null;
+    covers.running = false; covers.checking = false; covers.choice = null; abort = null;
     const doubts = covers.result?.ambiguous ?? [];
     if (doubts.length && !covers.result.cancelled) covers.review = { list: doubts, i: 0, items: doubts[0].items.slice(), loading: false, noMore: false, error: null, term: null };
-    covers.missing = await countMissingCovers().catch(() => 0);
+    Object.assign(covers, await countMissingCovers().catch(() => ({ missing: 0, totalGames: 0 })));
     await countSavedCovers().catch(() => {});
     if (!disposed) render(covers.review ? 'h3.state__title' : null);
+  }
+
+  async function fixBrokenCovers() {
+    const all = await db.getAllGames();
+    const toCheck = all.filter((g) => g.coverUrl && !g.coverManual);
+    if (!toCheck.length) return startCovers();
+    abort = new AbortController();
+    covers = { ...covers, running: true, checking: true, done: 0, total: toCheck.length, result: null, error: null, choice: null };
+    render('[data-act="cover-cancel"]');
+    const broken = [];
+    let idx = 0;
+    const worker = async () => {
+      while (idx < toCheck.length) {
+        if (abort.signal.aborted) return;
+        const g = toCheck[idx++];
+        const ok = await probeCoverUrl(g.coverUrl);
+        if (!ok) broken.push({ ...structuredClone(g), coverUrl: null, updatedAt: new Date().toISOString() });
+        covers.done++;
+        if (!disposed && !abort.signal.aborted) render('[data-act="cover-cancel"]');
+      }
+    };
+    try {
+      await Promise.all(Array.from({ length: Math.min(8, toCheck.length) }, worker));
+      if (abort.signal.aborted) {
+        covers.running = false; covers.checking = false; abort = null;
+        if (!disposed) render();
+        return;
+      }
+      if (broken.length) await db.putGames(broken);
+    } catch (e) {
+      covers.running = false; covers.checking = false; abort = null;
+      covers.error = e?.code || 'idb_unavailable';
+      if (!disposed) render();
+      return;
+    }
+    covers.checking = false;
+    return startCovers();
   }
 
   async function nextReview() {
@@ -632,7 +679,7 @@ export function mountImport(root, query) {
     r.i++;
     if (r.i >= r.list.length) {
       covers.review = null;
-      covers.missing = await countMissingCovers().catch(() => 0);
+      Object.assign(covers, await countMissingCovers().catch(() => ({ missing: 0, totalGames: 0 })));
       await countSavedCovers().catch(() => {});
       if (!disposed) render('h1');
       return;
@@ -712,6 +759,7 @@ export function mountImport(root, query) {
       setTimeout(() => URL.revokeObjectURL(url), 1000);
     }
     else if (a === 'cover-start') startCovers();
+    else if (a === 'cover-fix-broken') fixBrokenCovers();
     else if (a === 'details-start') startDetails();
     else if (a === 'saved-start') startSaved();
     else if (a === 'saved-cancel') abortCc?.abort();
@@ -746,7 +794,7 @@ export function mountImport(root, query) {
   }).catch(() => {});
   countSavedCovers().then(() => { if (!disposed && phase === 'idle' && !cc.running) render(); }).catch(() => {});
   countMissingDetails().then((n) => { info.missing = n; if (!disposed && phase === 'idle' && !info.running) render(); }).catch(() => {});
-  countMissingCovers().then((n) => { covers.missing = n; if (!disposed && phase === 'idle' && !covers.running) render(); }).catch(() => {});
+  countMissingCovers().then((c) => { Object.assign(covers, c); if (!disposed && phase === 'idle' && !covers.running) render(); }).catch(() => {});
   const csvFocus = query?.get('csv') === '1';
   render(csvFocus ? '[data-role="file-label"]' : null);
   return () => { disposed = true; abort?.abort(); abortInfo?.abort(); abortCc?.abort(); covers.choice?.resolve(null); };

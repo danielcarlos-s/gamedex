@@ -568,3 +568,29 @@ test('i18n: dicionários PT e EN têm exatamente as mesmas chaves', async () => 
   assert.deepEqual(missingInEn, [], 'faltando em en.js: ' + missingInEn.join(', '));
   assert.deepEqual(missingInPt, [], 'faltando em pt.js: ' + missingInPt.join(', '));
 });
+
+test('covers: coverMatchKey tolera Standard/Special Edition e queueCovers cai para SteamGridDB quando URL da Steam dá 404', async () => {
+  const { coverMatchKey } = await import('../../js/importers/covers.js');
+  assert.equal(coverMatchKey('Control Standard Edition'), 'control');
+  assert.equal(coverMatchKey('The Elder Scrolls V: Skyrim Special Edition'), 'the elder scrolls v skyrim');
+  assert.equal(coverMatchKey('Dark Souls Remastered'), 'dark souls remastered');
+
+  const g = createGame({ title: 'Control Standard Edition', ownerships: [{ store: 'steam', storeGameId: '870780' }], coverAppId: 870780 });
+  const saved = [];
+  await withFetch((u) => {
+    if (u.includes('/steam/search')) return jsonRes({ items: [{ appid: 870780, name: 'Control Ultimate Edition', coverUrl: 'https://cdn.steam/870780/library_600x900_2x.jpg' }] });
+    if (u.includes('/sgdb/search')) return jsonRes({ configured: true, items: [{ name: 'Control', coverUrl: 'https://cdn2.steamgriddb.com/grid/control.png' }] });
+    return jsonRes({ items: [] });
+  }, async () => {
+    const res = await queueCovers([g], {
+      workerUrl: 'https://w.test',
+      sgdb: true,
+      delayMs: 0,
+      verifyImage: async (url) => url === 'https://cdn2.steamgriddb.com/grid/control.png',
+      save: async (batch) => { saved.push(...batch); },
+    });
+    assert.equal(res.updated.length, 1);
+    assert.equal(res.updated[0].coverUrl, 'https://cdn2.steamgriddb.com/grid/control.png');
+    assert.equal(saved.length, 1);
+  });
+});

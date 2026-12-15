@@ -297,8 +297,8 @@ function formatEpicGame(details, appName, knownPlatforms) {
   if (plats.size === 0) plats.add('pc');
 
   const imgs = Array.isArray(details.keyImages) ? details.keyImages : [];
-  const tall = imgs.find((/** @type {any} */ i) => i?.type === 'DieselGameBoxTall' && typeof i.url === 'string' && i.url.startsWith('https://'))
-    || imgs.find((/** @type {any} */ i) => i?.type === 'OfferImageTall' && typeof i.url === 'string' && i.url.startsWith('https://'));
+  const tallTypes = ['DieselGameBoxTall', 'OfferImageTall', 'DieselStoreFrontTall', 'Thumbnail', 'VaultClosed'];
+  const tall = tallTypes.map((type) => imgs.find((/** @type {any} */ i) => i?.type === type && typeof i.url === 'string' && i.url.startsWith('https://'))).find(Boolean);
 
   const relDate = details.releaseInfo?.[0]?.releaseDate || details.releaseInfo?.[0]?.dateAdded || details.effectiveDate;
   return {

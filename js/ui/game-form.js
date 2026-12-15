@@ -120,7 +120,7 @@ export async function mountGameForm(root, id, opts = {}) {
 
   function coverHtml() {
     const img = draft.coverUrl
-      ? `<img src="${esc(localCover(draft.coverUrl))}" alt="" data-title="${esc(draft.title)}" ${draft.coverAppId ? `data-appid="${esc(draft.coverAppId)}"` : ''}>`
+      ? `<img src="${esc(localCover(draft.coverUrl))}" alt="" data-title="${esc(draft.title)}" referrerpolicy="no-referrer" ${draft.coverAppId ? `data-appid="${esc(draft.coverAppId)}"` : ''}>`
       : `<div class="cover-ph">${esc(draft.title || t('game.new'))}</div>`;
     let panel = '';
     if (cover.open) {
@@ -133,7 +133,7 @@ export async function mountGameForm(root, id, opts = {}) {
       else if (cover.error) panel += `<p class="field__error" role="alert">${esc(t('err.' + cover.error))}</p>`;
       else if (!cover.items.length) panel += `<p class="t-body" role="status">${esc(t('game.cover.none'))}</p>`;
       else panel += cover.items.map((it, i) => `<button type="button" class="cover-pick cut-a-6 is-chamfered" data-action="cover-pick" data-i="${i}" aria-label="${esc(t('game.cover.pick', { name: it.name }))}">
-          <img src="${esc(it.coverUrl)}" alt="" ${it.appid ? `data-appid="${esc(it.appid)}"` : ''} loading="lazy"><span>${esc(it.name)}</span></button>`).join('');
+          <img src="${esc(it.coverUrl)}" alt="" referrerpolicy="no-referrer" ${it.appid ? `data-appid="${esc(it.appid)}"` : ''} loading="lazy"><span>${esc(it.name)}</span></button>`).join('');
       if (!cover.loading && cover.items) {
         if (cover.noMore) panel += `<p class="t-body" role="status">${esc(t('import.review.nomore'))}</p>`;
         panel += `<div class="row"><button type="button" class="btn cut-a-8 is-chamfered" data-action="cover-more" ${cover.more ? 'disabled' : ''}>${esc(t(cover.more ? 'import.review.loading' : 'import.review.more'))}</button></div>`;
@@ -304,7 +304,7 @@ export async function mountGameForm(root, id, opts = {}) {
     try {
       const url = await workerUrl();
       if (!url) throw { code: 'worker_not_configured' };
-      cover.items = await searchCoverAll(term, url, undefined, (await db.getMeta('sgdbKey').catch(() => null)) || undefined);
+      cover.items = await searchCoverAll(term, url, undefined, (await db.getMeta('sgdbKey').catch(() => null)) || undefined, { includeAllSources: true, appid: steamAppId(draft) });
     } catch (e) {
       cover.error = e?.code || 'network';
     }
